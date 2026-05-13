@@ -4,6 +4,9 @@ const API_HISTORY = `${BASE}/history`;
 
 const THINKING_MSG = "ARIS está pensando...";
 const HISTORY_LOADING_MSG = "Cargando historial…";
+const LISTENING_MSG = "Escuchando...";
+const VOICE_UNSUPPORTED_MSG =
+  "Tu navegador no permite entrada de voz en este momento.";
 
 const msg = document.getElementById("msg");
 const send = document.getElementById("send");
@@ -13,8 +16,9 @@ const historyBtn = document.getElementById("history-btn");
 const historyOut = document.getElementById("history-out");
 const micBtn = document.getElementById("mic-btn");
 
-const VOICE_PENDING_MSG =
-  "Entrada por voz pendiente de activar.";
+let isSubmitting = false;
+let activeRecognition = null;
+let micCancelledByUser = false;
 
 function formatDate(iso) {
   if (!iso) return "—";
@@ -89,18 +93,14 @@ function renderHistory(items) {
   historyOut.appendChild(ul);
 }
 
-clearBtn.addEventListener("click", () => {
-  msg.value = "";
-  msg.focus();
-});
-
-send.addEventListener("click", async () => {
+async function submitMessage() {
   const text = (msg.value || "").trim();
   if (!text) {
     out.textContent = "Escribe un mensaje antes de enviar.";
     return;
   }
 
+  isSubmitting = true;
   out.textContent = THINKING_MSG;
   out.classList.add("is-loading");
   send.disabled = true;
@@ -124,12 +124,109 @@ send.addEventListener("click", async () => {
   } finally {
     out.classList.remove("is-loading");
     send.disabled = false;
+    isSubmitting = false;
   }
+}
+
+function speechErrorMessage(code) {
+  if (code === "not-allowed") return "Permiso de micrófono denegado.";
+  if (code === "no-speech") return "No se detectó voz. Prueba de nuevo.";
+  if (code === "audio-capture") return "No se pudo acceder al micrófono.";
+  if (code === "network") return "Error de red en el reconocimiento.";
+  if (code === "aborted") return "Escucha cancelada.";
+  return "Error de voz. Prueba de nuevo.";
+}
+
+function finishListening() {
+  micBtn.classList.remove("is-listening");
+  micBtn.disabled = false;
+  if (!isSubmitting) {
+    send.disabled = false;
+  }
+}
+
+clearBtn.addEventListener("click", () => {
+  msg.value = "";
+  msg.focus();
+});
+
+send.addEventListener("click", () => {
+  submitMessage();
 });
 
 micBtn.addEventListener("click", () => {
-  out.textContent = VOICE_PENDING_MSG;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    out.textContent = VOICE_UNSUPPORTED_MSG;
+    out.classList.remove("is-loading");
+    return;
+  }
+
+  if (activeRecognition) {
+    micCancelledByUser = true;
+    try {
+      activeRecognition.abort();
+    } catch (e) {
+      /* ignore */
+    }
+    activeRecognition = null;
+    finishListening();
+    out.textContent = "Escucha detenida.";
+    return;
+  }
+
+  const recognition = new SR();
+  activeRecognition = recognition;
+  recognition.lang = "es-ES";
+  recognition.interimResults = false;
+  recognition.continuous = false;
+  recognition.maxAlternatives = 1;
+
+  out.textContent = LISTENING_MSG;
   out.classList.remove("is-loading");
+  micBtn.classList.add("is-listening");
+  micBtn.disabled = true;
+  send.disabled = true;
+
+  recognition.onresult = (event) => {
+    let said = "";
+    for (let i = event.resultIndex; i < event.results.length; i += 1) {
+      said += event.results[i][0].transcript;
+    }
+    said = said.trim();
+    msg.value = said;
+    if (said) {
+      submitMessage();
+    } else {
+      out.textContent = "No se entendió nada. Habla de nuevo.";
+    }
+  };
+
+  recognition.onerror = (event) => {
+    activeRecognition = null;
+    const code = event.error || "";
+    if (code === "aborted" && micCancelledByUser) {
+      micCancelledByUser = false;
+      finishListening();
+      return;
+    }
+    micCancelledByUser = false;
+    out.textContent = speechErrorMessage(code);
+    finishListening();
+  };
+
+  recognition.onend = () => {
+    activeRecognition = null;
+    finishListening();
+  };
+
+  try {
+    recognition.start();
+  } catch (e) {
+    activeRecognition = null;
+    out.textContent = VOICE_UNSUPPORTED_MSG;
+    finishListening();
+  }
 });
 
 historyBtn.addEventListener("click", async () => {

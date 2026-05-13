@@ -420,6 +420,30 @@ body {
   transform: translateX(-50%) translateY(2px);
 }
 
+.btn-mic:disabled {
+  opacity: 0.75;
+  cursor: wait;
+}
+
+.btn-mic.is-listening {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.35),
+    0 8px 24px rgba(15, 52, 96, 0.14);
+  animation: mic-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes mic-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.3),
+      0 8px 24px rgba(15, 52, 96, 0.12);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(59, 130, 246, 0.2),
+      0 10px 28px rgba(37, 99, 235, 0.18);
+  }
+}
+
 .btn-mic-icon {
   font-size: 1.45rem;
   line-height: 1;

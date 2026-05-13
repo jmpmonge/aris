@@ -21,6 +21,11 @@ Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intenci�
 - **`OPENAI_API_KEY`**: si falta o la llamada falla, las consultas usan la respuesta local de refuerzo.
 - **`OPENAI_MODEL`**: modelo de chat (por defecto `gpt-5.5`). No guardar la clave en el repositorio; usar variables de entorno o tu gestor de secretos.
 
+## Voz en el navegador (v0.4)
+
+- El botón de **micrófono** usa la **Web Speech API** del navegador: el audio se transcribe **solo en cliente** y el texto se envía con el mismo flujo que **Enviar** (`POST /message`).
+- Suele requerir **HTTPS** o `localhost` y un navegador compatible (p. ej. Chrome). No se envía audio al backend.
+
 ## Objetivo del Nivel 1
 
 Crear una web sencilla que permita:
