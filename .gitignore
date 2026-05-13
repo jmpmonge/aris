@@ -27,3 +27,5 @@ data/history.json
 # Variables de entorno (si las usas más adelante)
 .env
 .env.local
+__pycache__/
+*.pyc
