@@ -14,29 +14,40 @@
           <p class="subtitle">Tu asistente personal</p>
         </header>
 
-        <div class="compose">
-          <label class="sr-only" for="msg">Mensaje</label>
-          <textarea
-            id="msg"
-            class="input-msg"
-            rows="4"
-            placeholder="Escribe tu mensaje…"
-          ></textarea>
-        </div>
+        <section class="stack-section" aria-label="Escribir mensaje">
+          <h2 class="section-label">Escribir</h2>
+          <div class="compose">
+            <label class="field-label" for="msg">Tu mensaje</label>
+            <textarea
+              id="msg"
+              class="input-msg"
+              rows="4"
+              placeholder="Escribe tu mensaje…"
+            ></textarea>
+            <button type="button" id="clear-btn" class="btn btn-clear">
+              Limpiar
+            </button>
+          </div>
+        </section>
 
-        <div class="actions">
-          <button type="button" id="send" class="btn btn-primary">Enviar</button>
-          <button type="button" id="history-btn" class="btn btn-secondary">
-            Ver historial
-          </button>
-        </div>
+        <section class="stack-section" aria-label="Enviar y historial">
+          <h2 class="section-label">Acciones</h2>
+          <div class="actions">
+            <button type="button" id="send" class="btn btn-primary">
+              Enviar
+            </button>
+            <button type="button" id="history-btn" class="btn btn-secondary">
+              Ver historial
+            </button>
+          </div>
+        </section>
 
-        <section class="response panel" aria-live="polite">
+        <section class="response panel stack-section" aria-live="polite">
           <h2 class="panel-title">Respuesta</h2>
           <div id="out" class="response-body">—</div>
         </section>
 
-        <section class="history-block panel" aria-live="polite">
+        <section class="history-block panel stack-section" aria-live="polite">
           <h2 class="panel-title">Historial</h2>
           <div id="history-out" class="history-out">
             Pulsa «Ver historial» para cargar.
