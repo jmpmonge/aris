@@ -1,9 +1,16 @@
+from backend.core.openai_client import try_consult_response
+
+
 class AssistantEngine:
-    """Procesa mensajes del usuario; respuesta provisional hasta Nivel 2+."""
+    """Procesa mensajes: reglas locales; consulta opcionalmente con OpenAI."""
 
     _KW_NOTA = ("nota", "apunta", "guarda")
     _KW_TAREA = ("tarea", "recuérdame", "pendiente")
     _KW_CALENDARIO = ("cita", "calendario", "evento", "reunión")
+
+    _CONSULTA_LOCAL = (
+        "He entendido tu consulta. Más adelante la conectaré con el núcleo de IA."
+    )
 
     def process_message(self, text: str) -> tuple[str, str]:
         t = text.lower()
@@ -22,7 +29,8 @@ class AssistantEngine:
                 "He preparado este evento provisional.",
                 "calendario",
             )
-        return (
-            "He entendido tu consulta. Más adelante la conectaré con el núcleo de IA.",
-            "consulta",
-        )
+
+        reply = try_consult_response(text)
+        if reply:
+            return (reply, "consulta")
+        return (self._CONSULTA_LOCAL, "consulta")

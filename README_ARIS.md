@@ -14,7 +14,12 @@ Después se podrá crear una app móvil que use el mismo backend.
 
 ## Nivel actual
 
-NIVEL 1 — Prototipo web local mínimo.
+Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intención `consulta` (v0.3 / Nivel 4 parcial)**: nota, tarea y calendario siguen con respuestas locales.
+
+## OpenAI (opcional)
+
+- **`OPENAI_API_KEY`**: si falta o la llamada falla, las consultas usan la respuesta local de refuerzo.
+- **`OPENAI_MODEL`**: modelo de chat (por defecto `gpt-5.5`). No guardar la clave en el repositorio; usar variables de entorno o tu gestor de secretos.
 
 ## Objetivo del Nivel 1
 
@@ -31,9 +36,12 @@ Crear una web sencilla que permita:
 backend/
 ├── main.py
 ├── core/
-│   └── assistant_engine.py
-└── models/
-    └── assistant_message.py
+│   ├── assistant_engine.py
+│   └── openai_client.py
+├── models/
+│   └── assistant_message.py
+└── storage/
+    └── history_store.py
 
 frontend/
 ├── index.html
