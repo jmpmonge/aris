@@ -1,0 +1,29 @@
+# Entorno virtual
+.venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Datos locales de la app (historial en ejecución)
+data/history.json
+
+# Sistema / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+
+# Variables de entorno (si las usas más adelante)
+.env
+.env.local
