@@ -7,6 +7,8 @@ const HISTORY_LOADING_MSG = "Cargando historial…";
 const LISTENING_MSG = "Escuchando...";
 const VOICE_UNSUPPORTED_MSG =
   "Tu navegador no permite entrada de voz en este momento.";
+const TTS_UNSUPPORTED_MSG =
+  "Tu navegador no permite salida por voz en este momento.";
 
 const msg = document.getElementById("msg");
 const send = document.getElementById("send");
@@ -15,6 +17,8 @@ const clearBtn = document.getElementById("clear-btn");
 const historyBtn = document.getElementById("history-btn");
 const historyOut = document.getElementById("history-out");
 const micBtn = document.getElementById("mic-btn");
+const ttsToggle = document.getElementById("tts-toggle");
+const ttsStopBtn = document.getElementById("tts-stop");
 
 let isSubmitting = false;
 let activeRecognition = null;
@@ -93,6 +97,74 @@ function renderHistory(items) {
   historyOut.appendChild(ul);
 }
 
+function canUseSpeechSynthesis() {
+  return typeof window.speechSynthesis !== "undefined" && window.speechSynthesis;
+}
+
+function pickSpanishVoice() {
+  if (!canUseSpeechSynthesis()) {
+    return null;
+  }
+  const voices = window.speechSynthesis.getVoices();
+  const es = voices.find(
+    (v) => v.lang && v.lang.toLowerCase().startsWith("es")
+  );
+  return es || null;
+}
+
+function refreshTtsStopButton() {
+  if (!ttsStopBtn) {
+    return;
+  }
+  const syn = window.speechSynthesis;
+  if (!syn) {
+    ttsStopBtn.disabled = true;
+    return;
+  }
+  ttsStopBtn.disabled = !syn.speaking && !syn.pending;
+}
+
+function stopSpeechOutput() {
+  if (canUseSpeechSynthesis()) {
+    window.speechSynthesis.cancel();
+  }
+  refreshTtsStopButton();
+}
+
+function speakArisReply(text) {
+  if (!ttsToggle || !ttsToggle.checked) {
+    return;
+  }
+  if (!canUseSpeechSynthesis()) {
+    return;
+  }
+  const plain = String(text || "").trim();
+  if (!plain) {
+    return;
+  }
+
+  const syn = window.speechSynthesis;
+  syn.cancel();
+
+  const u = new SpeechSynthesisUtterance(plain);
+  u.lang = "es-ES";
+  const voice = pickSpanishVoice();
+  if (voice) {
+    u.voice = voice;
+  }
+  u.onstart = refreshTtsStopButton;
+  u.onend = refreshTtsStopButton;
+  u.onerror = refreshTtsStopButton;
+
+  syn.speak(u);
+  window.setTimeout(refreshTtsStopButton, 50);
+}
+
+if (canUseSpeechSynthesis()) {
+  window.speechSynthesis.getVoices();
+  window.speechSynthesis.addEventListener("voiceschanged", refreshTtsStopButton);
+}
+
 async function submitMessage() {
   const text = (msg.value || "").trim();
   if (!text) {
@@ -117,7 +189,10 @@ async function submitMessage() {
     }
 
     const data = await res.json();
-    out.textContent = data.text ?? JSON.stringify(data);
+    const reply =
+      data.text != null ? String(data.text) : JSON.stringify(data);
+    out.textContent = reply;
+    speakArisReply(reply);
   } catch (e) {
     out.textContent =
       "No se pudo contactar con el servidor. ¿Está el backend en http://127.0.0.1:8000?";
@@ -152,6 +227,22 @@ clearBtn.addEventListener("click", () => {
 
 send.addEventListener("click", () => {
   submitMessage();
+});
+
+ttsToggle.addEventListener("change", () => {
+  if (ttsToggle.checked) {
+    if (!canUseSpeechSynthesis()) {
+      ttsToggle.checked = false;
+      out.textContent = TTS_UNSUPPORTED_MSG;
+      return;
+    }
+  } else {
+    stopSpeechOutput();
+  }
+});
+
+ttsStopBtn.addEventListener("click", () => {
+  stopSpeechOutput();
 });
 
 micBtn.addEventListener("click", () => {

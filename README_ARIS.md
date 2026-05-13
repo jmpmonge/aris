@@ -26,6 +26,11 @@ Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intenci�
 - El botón de **micrófono** usa la **Web Speech API** del navegador: el audio se transcribe **solo en cliente** y el texto se envía con el mismo flujo que **Enviar** (`POST /message`).
 - Suele requerir **HTTPS** o `localhost` y un navegador compatible (p. ej. Chrome). No se envía audio al backend.
 
+## Salida por voz (v0.5)
+
+- Opción **«Leer respuestas»** usa **`speechSynthesis`** del navegador: tras una respuesta exitosa de `POST /message`, se lee el texto de ARIS en voz alta (sin subir audio al servidor).
+- **«Detener voz»** cancela la lectura actual. Si el navegador no soporta síntesis, se muestra un mensaje claro en pantalla.
+
 ## Objetivo del Nivel 1
 
 Crear una web sencilla que permita:
