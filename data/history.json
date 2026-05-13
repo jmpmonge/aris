@@ -1,0 +1,20 @@
+[
+  {
+    "user_text": "apunta que mañana mire el correo",
+    "assistant_text": "He guardado esta nota provisionalmente.",
+    "intent_type": "nota",
+    "created_at": "2026-05-13T22:40:37.067231+00:00"
+  },
+  {
+    "user_text": "apunta que mañana mire el correo",
+    "assistant_text": "He guardado esta nota provisionalmente.",
+    "intent_type": "nota",
+    "created_at": "2026-05-13T22:54:20.506560+00:00"
+  },
+  {
+    "user_text": "apunta que mañana mire el calendario",
+    "assistant_text": "He guardado esta nota provisionalmente.",
+    "intent_type": "nota",
+    "created_at": "2026-05-13T22:54:56.021071+00:00"
+  }
+]
