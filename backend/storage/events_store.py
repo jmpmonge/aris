@@ -1,7 +1,96 @@
 import json
+import re
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
+
+
+def _strip_accents(s: str) -> str:
+    nkfd = unicodedata.normalize("NFD", s)
+    return "".join(c for c in nkfd if unicodedata.category(c) != "Mn")
+
+
+_QUESTION_LIKE_PREFIXES = (
+    "puedes decirme",
+    "podrias decirme",
+    "podrías decirme",
+    "que tengo",
+    "qué tengo",
+    "a que hora",
+    "a qué hora",
+    "donde",
+    "dónde",
+    "con quien",
+    "con quién",
+    "cuando",
+    "cuándo",
+    "tengo algo",
+    "hay algo",
+    "que hay",
+    "qué hay",
+    "cual es",
+    "cuál es",
+    "que citas tengo",
+    "qué citas tengo",
+)
+
+
+_AGENDA_SEARCH_STOPWORDS = frozenset(
+    {
+        "a",
+        "al",
+        "algo",
+        "como",
+        "con",
+        "cuando",
+        "cuanto",
+        "de",
+        "del",
+        "donde",
+        "el",
+        "en",
+        "es",
+        "esta",
+        "estas",
+        "este",
+        "esto",
+        "ha",
+        "han",
+        "has",
+        "hay",
+        "he",
+        "hora",
+        "la",
+        "las",
+        "le",
+        "les",
+        "lo",
+        "los",
+        "me",
+        "mi",
+        "mis",
+        "no",
+        "o",
+        "por",
+        "para",
+        "que",
+        "quien",
+        "se",
+        "si",
+        "son",
+        "su",
+        "sus",
+        "te",
+        "tu",
+        "tus",
+        "un",
+        "una",
+        "unos",
+        "unas",
+    }
+)
 
 
 def _utc_iso() -> str:
@@ -17,6 +106,62 @@ class EventsStore:
             file_path = root / "data" / "events.json"
         self._path = file_path
 
+    def _focus_path(self) -> Path:
+        return self._path.parent / "agenda_focus.json"
+
+    @staticmethod
+    def _normalize_search_text(value: str) -> str:
+        """Texto en minúsculas, sin acentos ni signos; espacios colapsados."""
+        raw = (value or "").strip().lower()
+        if not raw:
+            return ""
+        norm = _strip_accents(raw)
+        norm = re.sub(r"[^\w\s]+", " ", norm)
+        norm = re.sub(r"\s+", " ", norm).strip()
+        return norm
+
+    @staticmethod
+    def is_question_like(event: dict[str, Any]) -> bool:
+        """True si el evento parece ser una pregunta guardada por error (legado)."""
+        if not isinstance(event, dict):
+            return False
+        for key in ("title", "source_text"):
+            v = event.get(key)
+            if not isinstance(v, str):
+                continue
+            n = EventsStore._normalize_search_text(v)
+            if not n:
+                continue
+            for p in _QUESTION_LIKE_PREFIXES:
+                pn = EventsStore._normalize_search_text(p)
+                if pn and n.startswith(pn):
+                    return True
+        return False
+
+    def _event_search_blob(self, event: dict[str, Any]) -> str:
+        parts: list[str] = []
+        for key in (
+            "title",
+            "date_text",
+            "time_text",
+            "location",
+            "description",
+            "source_text",
+        ):
+            val = event.get(key)
+            if isinstance(val, str) and val.strip():
+                n = self._normalize_search_text(val)
+                if n:
+                    parts.append(n)
+        participants = event.get("participants")
+        if isinstance(participants, list):
+            for p in participants:
+                if isinstance(p, str) and p.strip():
+                    n = self._normalize_search_text(p)
+                    if n:
+                        parts.append(n)
+        return " ".join(parts)
+
     def _ensure_parent(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -31,16 +176,233 @@ class EventsStore:
         with open(self._path, "w", encoding="utf-8") as fp:
             json.dump(items, fp, ensure_ascii=False, indent=2)
 
-    def add_event(self, title: str) -> dict:
+    def get_focused_event_id(self) -> str | None:
+        p = self._focus_path()
+        if not p.is_file():
+            return None
+        try:
+            with open(p, encoding="utf-8") as fp:
+                data = json.load(fp)
+            eid = data.get("focused_event_id")
+            if eid is None or eid == "":
+                return None
+            return str(eid).strip() or None
+        except (json.JSONDecodeError, OSError):
+            return None
+
+    def set_focused_event_id(self, event_id: str | None) -> None:
+        self._ensure_parent()
+        p = self._focus_path()
+        if not event_id:
+            if p.is_file():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            return
+        with open(p, "w", encoding="utf-8") as fp:
+            json.dump(
+                {"focused_event_id": str(event_id)},
+                fp,
+                ensure_ascii=False,
+                indent=2,
+            )
+
+    def get_focused_event(self) -> dict[str, Any] | None:
+        eid = self.get_focused_event_id()
+        if not eid:
+            return None
+        return self.get_event_by_id(eid)
+
+    def get_event_by_id(self, event_id: str) -> dict[str, Any] | None:
+        for ev in self._load():
+            if str(ev.get("id", "")) == str(event_id):
+                return ev
+        return None
+
+    def add_event(self, event_data: str | dict[str, Any]) -> dict[str, Any]:
+        """
+        Crea un evento. Si event_data es str, comportamiento legado (solo título).
+        Si es dict, evento estructurado (v0.21+).
+        """
+        if isinstance(event_data, str):
+            items = self._load()
+            event = {
+                "id": str(uuid.uuid4()),
+                "title": (event_data or "").strip() or "Evento",
+                "created_at": _utc_iso(),
+            }
+            items.append(event)
+            self._save(items)
+            return event
+        return self._add_structured_event(event_data)
+
+    def _add_structured_event(self, data: dict[str, Any]) -> dict[str, Any]:
         items = self._load()
-        event = {
+        title = (
+            str(data.get("title", "")).strip() if data.get("title") is not None else ""
+        ) or "Evento"
+        event: dict[str, Any] = {
             "id": str(uuid.uuid4()),
             "title": title,
             "created_at": _utc_iso(),
         }
+        optional_keys = (
+            "date_text",
+            "time_text",
+            "location",
+            "description",
+            "participants",
+            "duration_minutes",
+            "source_text",
+            "confidence",
+            "needs_confirmation",
+            "missing_fields",
+        )
+        for k in optional_keys:
+            if k not in data:
+                continue
+            val = data[k]
+            if val is None:
+                continue
+            if k == "participants" and isinstance(val, list):
+                event[k] = val
+            elif k == "missing_fields" and isinstance(val, list):
+                event[k] = val
+            elif k in ("duration_minutes", "confidence"):
+                event[k] = val
+            elif k == "needs_confirmation":
+                event[k] = bool(val)
+            else:
+                s = str(val).strip()
+                if s:
+                    event[k] = s
         items.append(event)
         self._save(items)
         return event
 
+    def add_calendar_event(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Alias de compatibilidad con versiones anteriores del backend."""
+        return self.add_event(data)
+
     def get_events(self) -> list:
         return self._load()
+
+    def get_last_event(self) -> dict[str, Any] | None:
+        items = self._load()
+        if not items:
+            return None
+        return items[-1]
+
+    def search_events(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        """
+        Búsqueda simple por texto en campos conocidos (compat. eventos antiguos).
+        Penaliza eventos «pregunta-like» (títulos/source_text que parecen preguntas
+        guardadas por error en versiones anteriores) para que no se prioricen.
+        """
+        q_norm = self._normalize_search_text(query)
+        if not q_norm:
+            return []
+        items = self._load()
+        token_candidates = re.findall(r"[a-z0-9]+", q_norm)
+        tokens = [
+            t
+            for t in token_candidates
+            if len(t) >= 2 and t not in _AGENDA_SEARCH_STOPWORDS
+        ]
+        scored: list[tuple[float, int, dict[str, Any]]] = []
+        seen: set[str] = set()
+        for idx, ev in enumerate(items):
+            eid = str(ev.get("id", "")) or f"idx-{idx}"
+            if eid in seen:
+                continue
+            blob = self._event_search_blob(ev)
+            if not blob:
+                continue
+            score = 0.0
+            if q_norm in blob:
+                score += 3.0
+            if tokens:
+                token_hits = sum(1 for t in tokens if t in blob)
+                score += token_hits
+            if score <= 0:
+                continue
+            if EventsStore.is_question_like(ev):
+                score -= 5.0
+            seen.add(eid)
+            scored.append((score, idx, ev))
+        scored.sort(key=lambda x: (-x[0], -x[1]))
+        return [ev for score, _i, ev in scored if score > 0][:limit]
+
+    def update_event(
+        self, event_id: str, updates: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Fusiona updates en el evento; no borra campos con valores vacíos omitidos."""
+        items = self._load()
+        for i, ev in enumerate(items):
+            if str(ev.get("id", "")) != str(event_id):
+                continue
+            for k, val in (updates or {}).items():
+                if k in ("id", "created_at"):
+                    continue
+                if val is None:
+                    continue
+                if k == "participants" and isinstance(val, list):
+                    merged: list[str] = []
+                    prev = ev.get("participants")
+                    if isinstance(prev, list):
+                        for p in prev:
+                            if isinstance(p, str) and p.strip():
+                                merged.append(p.strip())
+                    for p in val:
+                        if p is None:
+                            continue
+                        ps = str(p).strip()
+                        if ps and ps not in merged:
+                            merged.append(ps)
+                    ev["participants"] = merged
+                elif k == "missing_fields" and isinstance(val, list):
+                    ev[k] = [str(x).strip() for x in val if str(x).strip()]
+                elif k == "duration_minutes":
+                    try:
+                        ev[k] = int(val)
+                    except (TypeError, ValueError):
+                        pass
+                elif k == "needs_confirmation":
+                    ev[k] = bool(val)
+                elif k == "confidence":
+                    try:
+                        ev[k] = float(val)
+                    except (TypeError, ValueError):
+                        pass
+                else:
+                    s = str(val).strip()
+                    if s:
+                        ev[k] = s
+            ev["updated_at"] = _utc_iso()
+            items[i] = ev
+            self._save(items)
+            return ev
+        return None
+
+    @staticmethod
+    def format_event_summary(event: dict[str, Any]) -> str:
+        """Frase compacta tipo «cita mañana a las 14:30 en hospital»."""
+        t = str(event.get("title") or "").strip() or "evento"
+        parts: list[str] = [t]
+        if event.get("date_text"):
+            parts.append(str(event.get("date_text")).strip())
+        tt = event.get("time_text")
+        if tt:
+            parts.append(f"a las {str(tt).strip()}")
+        loc = event.get("location")
+        if loc:
+            parts.append(f"en {str(loc).strip()}")
+        pp = event.get("participants")
+        if isinstance(pp, list) and pp:
+            names = ", ".join(str(p).strip() for p in pp if p and str(p).strip())
+            if names:
+                parts.append(f"con {names}")
+        if len(parts) == 1:
+            return t
+        return f"{parts[0]} {' '.join(parts[1:])}".strip()

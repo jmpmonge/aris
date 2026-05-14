@@ -2,6 +2,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
 def _utc_iso() -> str:
@@ -31,14 +32,33 @@ class TasksStore:
         with open(self._path, "w", encoding="utf-8") as fp:
             json.dump(items, fp, ensure_ascii=False, indent=2)
 
-    def add_task(self, title: str) -> dict:
+    def add_task(self, task_data: "str | dict[str, Any]") -> dict:
+        """Crea una tarea. Acepta str (legado: solo título) o dict con campos opcionales."""
         items = self._load()
-        task = {
-            "id": str(uuid.uuid4()),
-            "title": title,
-            "completed": False,
-            "created_at": _utc_iso(),
-        }
+        if isinstance(task_data, str):
+            title = (task_data or "").strip() or "Tarea"
+            task: dict[str, Any] = {
+                "id": str(uuid.uuid4()),
+                "title": title,
+                "completed": False,
+                "created_at": _utc_iso(),
+            }
+        else:
+            data = task_data or {}
+            title = (str(data.get("title") or "")).strip() or "Tarea"
+            task = {
+                "id": str(uuid.uuid4()),
+                "title": title,
+                "completed": False,
+                "created_at": _utc_iso(),
+            }
+            for k in ("date_text", "time_text", "priority"):
+                v = data.get(k)
+                if v is None:
+                    continue
+                s = str(v).strip()
+                if s:
+                    task[k] = s
         items.append(task)
         self._save(items)
         return task

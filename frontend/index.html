@@ -2,75 +2,140 @@
 <html lang="es">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
     <title>ARIS</title>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
     <div class="app-shell">
       <main class="app-card">
-        <header class="app-header">
-          <h1 class="brand">ARIS</h1>
-          <p class="subtitle">Tu asistente personal</p>
+        <header class="app-header app-header--assistant" role="banner">
+          <div class="app-header__brand">
+            <h1 class="brand">ARIS</h1>
+            <p class="subtitle">Tu asistente personal</p>
+          </div>
+          <div
+            class="app-status app-status--idle"
+            id="app-status"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            <span class="app-status__dot" aria-hidden="true"></span>
+            <span id="app-status-label" class="app-status__label">Listo</span>
+          </div>
         </header>
 
-        <section class="stack-section" aria-label="Escribir mensaje">
-          <h2 class="section-label">Escribir</h2>
-          <div class="compose">
-            <label class="field-label" for="msg">Tu mensaje</label>
-            <textarea
-              id="msg"
-              class="input-msg"
-              rows="4"
-              placeholder="Escribe tu mensaje…"
-            ></textarea>
-            <button type="button" id="clear-btn" class="btn btn-clear">
-              Limpiar
-            </button>
+        <p id="first-visit-hint" class="first-visit-hint" hidden>
+          Escribe o dicta con el micrófono. Lo demás queda aquí abajo.
+        </p>
+
+        <section
+          class="surface-card greeting-card"
+          id="greeting-card"
+          aria-label="Saludo"
+        >
+          <div class="greeting-card__accent" aria-hidden="true"></div>
+          <h2 class="greeting-card__title" id="greeting-title">
+            Buenos días, José
+          </h2>
+          <p class="greeting-card__line">Listo para ayudarte.</p>
+        </section>
+
+        <section class="surface-card suggestion-card" aria-label="Sugerencia">
+          <h2 class="surface-kicker">Sugerencia</h2>
+          <p class="surface-body surface-body--quiet">
+            Revisa tus tareas pendientes.
+          </p>
+        </section>
+
+        <section class="surface-card today-card" aria-label="Hoy">
+          <h2 class="surface-kicker">Hoy</h2>
+          <div class="today-grid">
+            <div class="today-block">
+              <h3 class="today-label">Eventos</h3>
+              <div id="today-events" class="today-lines">—</div>
+            </div>
+            <div class="today-block">
+              <h3 class="today-label">Tareas</h3>
+              <div id="today-tasks" class="today-lines">—</div>
+            </div>
           </div>
         </section>
 
-        <section class="stack-section" aria-label="Enviar y historial">
-          <h2 class="section-label">Acciones</h2>
-          <div class="actions">
-            <button type="button" id="send" class="btn btn-primary">
-              Enviar
-            </button>
-            <button type="button" id="history-btn" class="btn btn-secondary">
-              Ver historial
-            </button>
-            <button type="button" id="notes-btn" class="btn btn-secondary">
-              Ver notas
-            </button>
-            <button type="button" id="tasks-btn" class="btn btn-secondary">
-              Ver tareas
-            </button>
-            <button type="button" id="events-btn" class="btn btn-secondary">
-              Ver eventos
-            </button>
-          </div>
-          <div class="tts-controls">
-            <label class="tts-check">
-              <input type="checkbox" id="tts-toggle" />
-              <span>Leer respuestas</span>
-            </label>
-            <button
-              type="button"
-              id="tts-stop"
-              class="btn btn-tts-stop"
-              disabled
-            >
-              Detener voz
-            </button>
-          </div>
-        </section>
+        <div id="secondary-panels" class="secondary-panels" hidden>
+          <section
+            class="secondary-panel secondary-panel--hidden"
+            id="panel-history"
+            data-panel-id="history"
+            hidden
+            aria-label="Historial"
+          >
+            <div id="history-out" class="history-out">
+              Historial: sin acceso en la interfaz en esta versión (véase docs/versions/v0.20.md).
+            </div>
+          </section>
+          <section
+            class="secondary-panel secondary-panel--hidden"
+            id="panel-notes"
+            data-panel-id="notes"
+            hidden
+            aria-label="Notas"
+          >
+            <p id="notes-feedback" class="notes-feedback" aria-live="polite"></p>
+            <div id="notes-out" class="data-panel-out">
+              Pulsa «Notas» en la barra inferior para cargar.
+            </div>
+          </section>
+          <section
+            class="secondary-panel secondary-panel--hidden"
+            id="panel-tasks"
+            data-panel-id="tasks"
+            hidden
+            aria-label="Tareas"
+          >
+            <p id="tasks-feedback" class="tasks-feedback" aria-live="polite"></p>
+            <div id="tasks-out" class="data-panel-out">
+              Pulsa «Tareas» en la barra inferior para cargar.
+            </div>
+          </section>
+          <section
+            class="secondary-panel secondary-panel--hidden"
+            id="panel-events"
+            data-panel-id="events"
+            hidden
+            aria-label="Eventos"
+          >
+            <div id="events-out" class="data-panel-out">
+              Pulsa «Eventos» en la barra inferior para cargar.
+            </div>
+          </section>
+        </div>
 
-        <section class="response panel stack-section" aria-live="polite">
-          <h2 class="panel-title">Respuesta</h2>
-          <div id="out" class="response-body">—</div>
+        <div class="app-foot-cluster">
+        <section
+          class="conversation-stack"
+          aria-label="Conversación"
+          aria-live="polite"
+        >
+          <h2 class="surface-kicker conversation-stack__title">Reciente</h2>
+          <div
+            id="chat-recent-scroll"
+            class="chat-recent-scroll"
+            role="region"
+            aria-label="Historial del chat"
+          >
+            <div
+              id="chat-recent-list"
+              class="chat-thread chat-thread--recent"
+            ></div>
+          </div>
           <div
             id="pending-confirm"
-            class="pending-confirm"
+            class="pending-confirm pending-confirm--in-stack"
             hidden
             aria-hidden="true"
           >
@@ -97,48 +162,103 @@
               </div>
             </div>
           </div>
-        </section>
-
-        <section class="history-block panel stack-section" aria-live="polite">
-          <h2 class="panel-title">Historial</h2>
-          <div id="history-out" class="history-out">
-            Pulsa «Ver historial» para cargar.
+          <div class="composer-dock composer-dock--in-card">
+            <div class="composer-dock__inner composer-dock__inner--compact">
+              <div id="composer-input-wrap" class="composer-input-wrap composer-input-wrap--empty">
+                <label class="sr-only" for="msg">Mensaje para ARIS</label>
+                <input
+                  type="text"
+                  id="msg"
+                  class="input-msg input-msg--composer-line"
+                  placeholder="Mensaje..."
+                  autocomplete="off"
+                  enterkeyhint="send"
+                />
+                <button
+                  type="button"
+                  id="contextual-action-btn"
+                  class="contextual-action-btn contextual-action-btn--mic"
+                  aria-label="Hablar"
+                >
+                  <span
+                    class="ctx-icon ctx-icon--mic"
+                    aria-hidden="true"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      xmlns="http://www.w3.org/2000/svg"
+                    >
+                      <rect
+                        x="9.75"
+                        y="4"
+                        width="4.5"
+                        height="9"
+                        rx="2.25"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linejoin="round"
+                      />
+                      <path
+                        d="M7.35 9.25C7.35 14.05 9.05 15.55 12 15.55 14.95 15.55 16.65 14.05 16.65 9.25"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                      <path
+                        d="M12 15.55V18.35M9.75 18.35h4.5"
+                        stroke="currentColor"
+                        stroke-width="1.6"
+                        stroke-linecap="round"
+                      />
+                    </svg>
+                  </span>
+                  <span
+                    class="ctx-icon ctx-icon--send"
+                    aria-hidden="true"
+                  >
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      xmlns="http://www.w3.org/2000/svg"
+                    >
+                      <path
+                        d="M12 17V7.5M8 11.5l4-4 4 4"
+                        stroke="currentColor"
+                        stroke-width="1.85"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </span>
+                </button>
+              </div>
+            </div>
           </div>
         </section>
-
-        <section class="notes-block panel stack-section" aria-live="polite">
-          <h2 class="panel-title">Notas guardadas</h2>
-          <p id="notes-feedback" class="notes-feedback" aria-live="polite"></p>
-          <div id="notes-out" class="data-panel-out">
-            Pulsa «Ver notas» para cargar.
-          </div>
-        </section>
-
-        <section class="tasks-block panel stack-section" aria-live="polite">
-          <h2 class="panel-title">Tareas guardadas</h2>
-          <p id="tasks-feedback" class="tasks-feedback" aria-live="polite"></p>
-          <div id="tasks-out" class="data-panel-out">
-            Pulsa «Ver tareas» para cargar.
-          </div>
-        </section>
-
-        <section class="events-block panel stack-section" aria-live="polite">
-          <h2 class="panel-title">Eventos guardados</h2>
-          <div id="events-out" class="data-panel-out">
-            Pulsa «Ver eventos» para cargar.
-          </div>
-        </section>
+        <nav class="app-tab-bar" aria-label="Navegación principal">
+          <button
+            type="button"
+            class="app-tab is-active"
+            data-tab="home"
+            id="tab-home"
+          >
+            Inicio
+          </button>
+          <button type="button" class="app-tab" data-tab="notes" id="tab-notes">
+            Notas
+          </button>
+          <button type="button" class="app-tab" data-tab="tasks" id="tab-tasks">
+            Tareas
+          </button>
+          <button type="button" class="app-tab" data-tab="events" id="tab-events">
+            Eventos
+          </button>
+        </nav>
+        </div>
       </main>
     </div>
-
-    <button
-      type="button"
-      id="mic-btn"
-      class="btn-mic"
-      aria-label="Dictar mensaje con la voz"
-    >
-      <span class="btn-mic-icon" aria-hidden="true">🎙️</span>
-    </button>
 
     <script src="app.js"></script>
   </body>

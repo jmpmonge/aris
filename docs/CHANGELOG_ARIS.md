@@ -15,6 +15,7 @@ Documentación por versiones del proyecto **ARIS**. El detalle de cada versión 
 - **v0.17**: tag `v0.17` en el commit que incorpora `pending_action`, la carpeta `docs/` y la resolución de respuestas al pendiente (`resolve_pending_reply`: reglas locales mínimas + `try_pending_reply_analysis` con OpenAI para casos dudosos).
 - **v0.18**: tag `v0.18` en el commit que añade `ui_hint` en la respuesta de `POST /message` y la tarjeta **Guardar** / **Cancelar** en el frontend solo cuando el pendiente no se resuelve (`needs_clarification` / `unknown`).
 - **v0.19**: versión de **estabilización** (documentación, plantillas y coherencia del repo); **sin** funcionalidades nuevas ni cambio de contratos de API.
+- **v0.21**: **motor GPT estructurado** unificado (backend): ver [v0.21.md](versions/v0.21.md). Único contrato JSON para `create_note` / `create_task` / `create_calendar_event` / `query_calendar` / `update_calendar_event` / `needs_clarification` / `general_query`; consultas de agenda se resuelven con candidatos locales y `try_resolve_calendar_query`; GPT general solo si `general_query`; foco en `agenda_focus.json`; `search_events` penaliza eventos «pregunta-like»; mismo `POST /message` / `GET /events`; **sin** frontend ni endpoints nuevos.
 
 ## Resumen por versión
 
@@ -39,7 +40,31 @@ Documentación por versiones del proyecto **ARIS**. El detalle de cada versión 
 | v0.17 | `v0.17` | *(mismo que `git rev-parse --short v0.17^{commit}`)* | Confirmación inteligente de acciones ambiguas (`pending_action`, `resolve_pending_reply`, OpenAI para respuestas dudosas) |
 | v0.18 | `v0.18` | *(mismo que `git rev-parse --short v0.18^{commit}`)* | Confirmación visual mínima con `ui_hint` (`confirm_rescue`) |
 | v0.19 | `v0.19` | *(al etiquetar)* | Estabilización: documentación y coherencia, sin features nuevas |
+| v0.20 | *(al etiquetar)* | *(pendiente)* | Interfaz asistente compacta (mic/enviar contextual, nav inferior, TTS solo si entrada por voz, **Reciente** con historial vía `GET /history`); ver [v0.20.md](versions/v0.20.md) |
+| v0.21 | *(al etiquetar)* | *(pendiente)* | Motor GPT estructurado unificado (`try_structured_user_intent`, `try_resolve_calendar_query`), notas/tareas/agenda con contrato JSON cerrado; incl. v0.21.1 ficha operativa (`build_agenda_context_packet`); ver [v0.21.md](versions/v0.21.md) |
+
+### v0.21 — Motor GPT estructurado de agenda
+
+- **v0.21.1**: introduce la **ficha operativa de agenda / context packet** (`build_agenda_context_packet`) para futuras llamadas GPT estructuradas; no cambia comportamiento todavía.
+- Centraliza la interpretación de notas, tareas y calendario en GPT estructurado.
+- Añade contrato JSON cerrado con `operation`, `note`, `task`, `calendar_event`, `calendar_query`, `calendar_update`, `missing_fields`.
+- Mejora creación de eventos: políticas claras de mínimos (`title + date_text + time_text`) y aviso de campos faltantes.
+- Añade consulta de agenda local con candidatos reales (`search_events`) y resolutor GPT específico (`try_resolve_calendar_query`).
+- Añade actualización/completado de eventos a partir de la conversación.
+- Evita que preguntas de agenda vayan a GPT general (solo `general_query` puede salir a consulta general).
+- Penaliza eventos «pregunta-like» en la búsqueda para no devolver preguntas guardadas por error.
+- Mantiene compatibilidad con eventos antiguos.
+- No modifica frontend.
+
+### v0.20 — Interfaz asistente compacta
+
+- Reorganiza la interfaz hacia un modelo de app asistente.
+- Integra micrófono/enviar en un botón contextual dentro del input.
+- Elimina controles visibles de lectura manual.
+- Añade lectura automática solo cuando la entrada fue por voz.
+- Mantiene navegación inferior Inicio / Notas / Tareas / Eventos.
+- No modifica backend ni endpoints.
 
 ## Índice de documentos
 
-- [v0.1](versions/v0.1.md) · [v0.2](versions/v0.2.md) · [v0.3](versions/v0.3.md) · [v0.4](versions/v0.4.md) · [v0.5](versions/v0.5.md) · [v0.6](versions/v0.6.md) · [v0.7](versions/v0.7.md) · [v0.8](versions/v0.8.md) · [v0.9](versions/v0.9.md) · [v0.10](versions/v0.10.md) · [v0.11](versions/v0.11.md) · [v0.12](versions/v0.12.md) · [v0.13](versions/v0.13.md) · [v0.14](versions/v0.14.md) · [v0.15](versions/v0.15.md) · [v0.16](versions/v0.16.md) · [v0.17](versions/v0.17.md) · [v0.18](versions/v0.18.md) · [v0.19](versions/v0.19.md) · [Estado actual](ESTADO_ACTUAL_ARIS.md)
+- [v0.1](versions/v0.1.md) · [v0.2](versions/v0.2.md) · [v0.3](versions/v0.3.md) · [v0.4](versions/v0.4.md) · [v0.5](versions/v0.5.md) · [v0.6](versions/v0.6.md) · [v0.7](versions/v0.7.md) · [v0.8](versions/v0.8.md) · [v0.9](versions/v0.9.md) · [v0.10](versions/v0.10.md) · [v0.11](versions/v0.11.md) · [v0.12](versions/v0.12.md) · [v0.13](versions/v0.13.md) · [v0.14](versions/v0.14.md) · [v0.15](versions/v0.15.md) · [v0.16](versions/v0.16.md) · [v0.17](versions/v0.17.md) · [v0.18](versions/v0.18.md) · [v0.19](versions/v0.19.md) · [v0.20](versions/v0.20.md) · [v0.21](versions/v0.21.md) · [Estado actual](ESTADO_ACTUAL_ARIS.md)

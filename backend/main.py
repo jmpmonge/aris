@@ -50,11 +50,22 @@ def message(body: UserMessage):
     reply_text, intent_type, stored_override, ui_hint = engine.process_message(body.text)
     payload = stored_override if stored_override is not None else body.text
     if intent_type == "nota":
-        notes_store.add_note(payload)
+        if isinstance(payload, dict):
+            notes_store.add_note(str(payload.get("content") or "").strip() or body.text)
+        else:
+            notes_store.add_note(str(payload))
     elif intent_type == "tarea":
-        tasks_store.add_task(payload)
+        if isinstance(payload, dict):
+            tasks_store.add_task(payload)
+        else:
+            tasks_store.add_task(str(payload))
     elif intent_type == "calendario":
-        events_store.add_event(payload)
+        if isinstance(payload, dict):
+            saved = events_store.add_event(payload)
+        else:
+            saved = events_store.add_event(str(payload))
+        if isinstance(saved, dict) and saved.get("id"):
+            events_store.set_focused_event_id(str(saved["id"]))
     history_store.save_interaction(body.text, reply_text, intent_type)
     return AssistantResponse(text=reply_text, type="assistant", ui_hint=ui_hint)
 
