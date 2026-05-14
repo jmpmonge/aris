@@ -51,7 +51,15 @@ def message(body: UserMessage):
     payload = stored_override if stored_override is not None else body.text
     if intent_type == "nota":
         if isinstance(payload, dict):
-            notes_store.add_note(str(payload.get("content") or "").strip() or body.text)
+            # v0.21.4d — Si trae title o content, lo guardamos estructurado.
+            title = (payload.get("title") or "").strip() if payload.get("title") else ""
+            content = (payload.get("content") or "").strip() if payload.get("content") else ""
+            if title or content:
+                notes_store.add_note(
+                    {"title": title or None, "content": content or body.text}
+                )
+            else:
+                notes_store.add_note(body.text)
         else:
             notes_store.add_note(str(payload))
     elif intent_type == "tarea":

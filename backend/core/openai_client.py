@@ -1191,6 +1191,210 @@ def try_complete_pending_calendar_event(
         return None
 
 
+# ---------------------------------------------------------------------------
+# v0.21.4d — Notas estructuradas: título inferido, contenido NO inventado.
+#
+# Distinguir TEMA/TÍTULO (lo que la nota trata) de CONTENIDO REAL (lo que la
+# nota dice). GPT puede inferir el título a partir del tema, pero nunca
+# inventa, desarrolla, explica ni amplía el contenido.
+# ---------------------------------------------------------------------------
+
+_NOTE_STRUCT_INTENTS = frozenset(
+    {
+        "note_title_only",
+        "note_content",
+        "note_title_and_content",
+        "cancel",
+        "needs_clarification",
+        "other",
+    }
+)
+
+_NOTE_STRUCT_SYSTEM = """Eres el ESTRUCTURADOR DE NOTAS de ARIS (asistente personal local).
+
+El usuario está creando una NOTA. Tu única tarea es separar TÍTULO y CONTENIDO
+sin inventar nada. No expliques, no desarrolles, no amplíes, no resumas el
+contenido. NO uses tu conocimiento general para completar la nota.
+
+Tu salida es UN ÚNICO JSON válido (sin markdown ni texto fuera del JSON):
+
+{
+  "intent": "note_title_only" | "note_content" | "note_title_and_content" | "cancel" | "needs_clarification" | "other",
+  "title": null,
+  "content": null,
+  "confidence": 0.0,
+  "missing_fields": [],
+  "reason": ""
+}
+
+Cómo distinguir tema/título y contenido:
+- Es TEMA/TÍTULO cuando el usuario solo nombra ASUNTO o ÁREA, sin afirmar nada
+  concreto sobre él. Ej.: "una reflexión sobre X", "una idea sobre X",
+  "algo sobre X", "una nota sobre X". El usuario indica DE QUÉ va la nota,
+  no QUÉ dice.
+- Es CONTENIDO cuando hay una AFIRMACIÓN, descripción, hipótesis o frase con
+  verbo principal que dice algo concreto. Ej.: "podría tratarse de…",
+  "X es Y porque…", "X funciona como…", "mañana llamo a Z para…".
+- Si hay duda, prefiere "needs_clarification" o "note_title_only".
+
+Reglas duras:
+- NO inventes contenido. Si el usuario solo da un TEMA, intent = "note_title_only"
+  y content = null.
+- Si hay contenido real, copia el texto del usuario en "content" haciendo solo
+  cambios mínimos: mayúscula inicial, punto final, eliminar muletilla inicial
+  muy evidente ("eh,", "pues,", "bueno,"). No reescribas, no resumas, no
+  expandas. Conserva el sentido y casi las palabras.
+- Si el usuario aporta "título: X. contenido: Y" (o "title: X" / "content: Y"),
+  intent = "note_title_and_content".
+- Si el usuario dice "no" / "cancela" / "olvídalo" / "no lo guardes":
+  intent = "cancel".
+- Si el mensaje no parece dirigido a la nota: intent = "other".
+
+Inferencia de título (solo desde el texto del usuario, sin añadir ideas):
+- Para TEMA: convierte "una reflexión sobre X" → "Reflexión sobre X";
+  "una idea sobre X" → "Idea sobre X"; "algo sobre X" → "X" o "Nota sobre X".
+- Para CONTENIDO sin título explícito: genera un título corto (3–8 palabras)
+  basado SOLO en sustantivos/claves del propio contenido. No añadas conceptos
+  externos.
+- Capitaliza solo la primera palabra; mantén nombres propios.
+- Sin comillas, sin punto final.
+
+"missing_fields": lista los campos aún sin valor:
+- Si solo title: ["content"].
+- Si solo content: [] (porque title puede inferirse).
+- Si nada: ["title_or_content"].
+
+"reason": una frase breve en español para depuración.
+
+Si hay un pending de nota con un "title" ya guardado y el nuevo mensaje aporta
+contenido, intent = "note_content" y NO repitas el título: solo devuelve
+"content". El backend reutilizará el título pendiente.
+
+Devuelve SOLO JSON válido."""
+
+
+def _normalize_note_struct(data: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return None
+    intent_raw = str(data.get("intent", "")).strip().lower()
+    if intent_raw not in _NOTE_STRUCT_INTENTS:
+        intent_raw = "needs_clarification"
+
+    try:
+        conf = float(data.get("confidence", 0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    conf = max(0.0, min(1.0, conf))
+
+    def _s(key: str) -> Optional[str]:
+        v = data.get(key)
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s or None
+
+    missing = data.get("missing_fields")
+    missing_norm: list[str] = []
+    if isinstance(missing, list):
+        for m in missing:
+            s = str(m).strip()
+            if s:
+                missing_norm.append(s)
+
+    reason = str(data.get("reason") or "").strip()
+
+    return {
+        "intent": intent_raw,
+        "title": _s("title"),
+        "content": _s("content"),
+        "confidence": conf,
+        "missing_fields": missing_norm,
+        "reason": reason,
+    }
+
+
+def try_note_structuring(
+    user_text: str,
+    pending_note: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Estructura el mensaje del usuario como título/contenido de nota.
+
+    Devuelve dict normalizado o None ante: sin API key, error de OpenAI,
+    JSON inválido o entrada vacía. El llamador (assistant_engine) debe tener
+    un fallback local si esta función devuelve None.
+    """
+    text = (user_text or "").strip()
+    if not text:
+        return None
+
+    key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not key:
+        logger.debug("note_structuring: sin OPENAI_API_KEY")
+        return None
+
+    model = (os.getenv("OPENAI_MODEL") or "gpt-5.5").strip() or "gpt-5.5"
+
+    pending_view: dict[str, Any] = {}
+    if isinstance(pending_note, dict):
+        pending_view = {
+            "title": pending_note.get("title"),
+            "content": pending_note.get("content"),
+            "missing_fields": list(pending_note.get("missing_fields") or []),
+            "original_text": pending_note.get("original_text"),
+        }
+    try:
+        pending_payload = json.dumps(pending_view, ensure_ascii=False)
+    except (TypeError, ValueError):
+        pending_payload = "{}"
+
+    user_block = (
+        "Pending_action de nota (datos ya conocidos, en JSON):\n"
+        f"{pending_payload}\n\n"
+        "Mensaje actual del usuario (puede venir de voz transcrita):\n"
+        f"{text}"
+    )
+
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=key)
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _NOTE_STRUCT_SYSTEM},
+                {"role": "user", "content": user_block},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=500,
+            temperature=0.1,
+        )
+        raw = completion.choices[0].message.content
+        if raw is None:
+            logger.warning("note_structuring: contenido vacío del modelo")
+            return None
+        try:
+            data = json.loads(str(raw).strip())
+        except json.JSONDecodeError as err:
+            logger.warning("note_structuring: JSON inválido: %s", err)
+            return None
+        out = _normalize_note_struct(data)
+        if out is None:
+            logger.warning("note_structuring: normalización rechazada")
+            return None
+        logger.debug(
+            "note_structuring OK: intent=%s confidence=%.2f title=%s content=%s",
+            out["intent"],
+            out["confidence"],
+            bool(out.get("title")),
+            bool(out.get("content")),
+        )
+        return out
+    except Exception:
+        logger.exception("note_structuring: fallo en OpenAI")
+        return None
+
+
 def _normalize_agenda_motor(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     ci = str(data.get("calendar_intent", "")).strip().lower()
     if ci not in _AGENDA_INTENTS:

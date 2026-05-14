@@ -31,13 +31,42 @@ class NotesStore:
         with open(self._path, "w", encoding="utf-8") as fp:
             json.dump(items, fp, ensure_ascii=False, indent=2)
 
-    def add_note(self, content: str) -> dict:
+    def add_note(self, note_data: "str | dict") -> dict:
+        """
+        Crea una nota. Si `note_data` es str: comportamiento legado (solo `content`).
+        Si es dict: nota estructurada con `title` y/o `content` (v0.21.4d).
+
+        Compatibilidad: GET /notes sigue devolviendo el listado tal cual, incluyendo
+        notas antiguas sin `title`.
+        """
         items = self._load()
-        note = {
+        if isinstance(note_data, str):
+            note = {
+                "id": str(uuid.uuid4()),
+                "content": note_data,
+                "created_at": _utc_iso(),
+            }
+            items.append(note)
+            self._save(items)
+            return note
+
+        if not isinstance(note_data, dict):
+            note_data = {"content": str(note_data)}
+
+        title = note_data.get("title")
+        content = note_data.get("content")
+        title_s = str(title).strip() if title else ""
+        content_s = str(content).strip() if content else ""
+
+        note: dict = {
             "id": str(uuid.uuid4()),
-            "content": content,
             "created_at": _utc_iso(),
         }
+        if title_s:
+            note["title"] = title_s
+        # Para conservar la compatibilidad con frontend y endpoints, siempre
+        # rellenamos `content` con algo: si solo hay título, se usa el título.
+        note["content"] = content_s or title_s
         items.append(note)
         self._save(items)
         return note
@@ -53,11 +82,18 @@ class NotesStore:
         self._save(kept)
         return True
 
-    def update_note(self, note_id: str, content: str) -> dict | None:
+    def update_note(self, note_id: str, content: str, title: str | None = None) -> dict | None:
         items = self._load()
         for n in items:
             if n.get("id") == note_id:
                 n["content"] = content
+                if title is not None:
+                    t = str(title).strip()
+                    if t:
+                        n["title"] = t
+                    elif "title" in n:
+                        n.pop("title", None)
+                n["updated_at"] = _utc_iso()
                 self._save(items)
                 return n
         return None

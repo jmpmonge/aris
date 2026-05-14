@@ -4,7 +4,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 
 from dotenv import load_dotenv
@@ -20,6 +20,7 @@ from backend.core.openai_client import (
     try_calendar_event_extraction,
     try_complete_pending_calendar_event,
     try_consult_response,
+    try_note_structuring,
     try_pending_reply_analysis,
     try_resolve_calendar_query,
     try_structured_intent_analysis,
@@ -349,6 +350,114 @@ def _is_bare_calendar_intent(text: str) -> bool:
     if re.search(r"\bcon\s+\S", raw, flags=re.IGNORECASE):
         return False
     if re.search(r"\ben\s+\S", raw, flags=re.IGNORECASE):
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# v0.21.4d — Detección de intención de NOTA en mensajes mínimos / vagos.
+#
+# Sirve para abrir una pending_action de nota cuando el usuario solo dice
+# "quiero una nota" / "apúntame una nota" sin contenido. No pisa la detección
+# de calendario: solo se evalúa después.
+# ---------------------------------------------------------------------------
+
+_NOTE_ACTION_VERBS: tuple[str, ...] = (
+    "anota",
+    "anotame",
+    "apunta",
+    "apuntame",
+    "guarda",
+    "guardame",
+    "crea",
+    "creame",
+    "haz",
+    "hazme",
+    "registra",
+    "registrame",
+    "quiero",
+    "quisiera",
+    "necesito",
+    "ponme",
+    "anademe",
+    "añademe",
+    "anade",
+    "añade",
+)
+_NOTE_NOUNS: tuple[str, ...] = ("nota", "notita", "apunte")
+
+
+def _looks_like_note_action(text: str) -> bool:
+    if not text:
+        return False
+    t = _strip_accents(text.lower())
+    t = re.sub(r"[^\w\s]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return False
+    tokens = t.split()
+    if not tokens:
+        return False
+    if not any(n in t for n in _NOTE_NOUNS):
+        return False
+    if any(
+        tok in _NOTE_ACTION_VERBS
+        or tok.startswith("anotam")
+        or tok.startswith("apuntam")
+        or tok.startswith("guardam")
+        or tok.startswith("creame")
+        or tok.startswith("registram")
+        for tok in tokens
+    ):
+        return True
+    return False
+
+
+# v0.21.4d — Frases que indican que el usuario solo está dando un TEMA, no contenido.
+_NOTE_TOPIC_PREFIXES: tuple[str, ...] = (
+    "una reflexion sobre",
+    "una reflexion acerca de",
+    "una idea sobre",
+    "una idea acerca de",
+    "algo sobre",
+    "algo acerca de",
+    "una nota sobre",
+    "una nota acerca de",
+    "un apunte sobre",
+    "un apunte acerca de",
+    "sobre el tema de",
+    "sobre el tema",
+    "tema:",
+    "titulo:",
+    "el titulo es",
+)
+_NOTE_EXPLICIT_TITLE_RE = re.compile(
+    r"\bt[ií]tulo\s*[:\-]\s*(.+?)(?:[\.,;]\s*contenido\s*[:\-]\s*(.+))?$",
+    flags=re.IGNORECASE,
+)
+_NOTE_EXPLICIT_CONTENT_RE = re.compile(
+    r"\bcontenido\s*[:\-]\s*(.+)$",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_bare_note_intent(text: str) -> bool:
+    """True si el mensaje es claramente "quiero una nota" sin contenido."""
+    if not _looks_like_note_action(text):
+        return False
+    raw = (text or "").strip()
+    norm = _strip_accents(raw.lower())
+    norm = re.sub(r"[^\w\s]+", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm:
+        return False
+    tokens = norm.split()
+    # Mensajes "vacíos" como: "quiero una nota", "crea una nota", "apuntame una nota".
+    if len(tokens) <= 5:
+        return True
+    # Si el usuario añade "sobre" / "acerca de" / "que…", entonces ya aporta tema
+    # o contenido: lo maneja el motor estructurado, no la intercepción.
+    if any(k in norm for k in (" sobre ", " acerca ", " que ", " donde ", " cuando ")):
         return False
     return True
 
@@ -1017,6 +1126,14 @@ class AssistantEngine:
             if handled is not None:
                 return handled
 
+        # v0.21.4d — Si la pending es de nota estructurada, interpretamos el
+        # mensaje como completado del título/contenido (no como nota nueva ni
+        # como confirmación genérica). Nunca cae a GPT general.
+        if self._pending_is_note_completion(pending):
+            handled = self._try_complete_pending_note(raw, pending)
+            if handled is not None:
+                return handled
+
         resolved = resolve_pending_reply(raw, pending)
         category = resolved["decision"]
         logger.info(
@@ -1178,6 +1295,353 @@ class AssistantEngine:
         payload["missing_fields"] = self._pending_calendar_missing_fields(payload)
         return payload
 
+    # ------------------------------------------------------------------
+    # v0.21.4d — Notas estructuradas: pending de nota y completado.
+    # ------------------------------------------------------------------
+
+    def _minimal_note_pending_payload(self, raw: str) -> dict[str, Any]:
+        """Pending mínima para "quiero una nota" sin tema ni contenido."""
+        return {
+            "original_text": raw,
+            "suggested_intent": "nota",
+            "pending_kind": "note_completion",
+            "title": None,
+            "content": None,
+            "clean_content": None,
+            "missing_fields": ["title_or_content"],
+            "confidence": None,
+            "created_at": _utc_iso(),
+            "note_structured": True,
+        }
+
+    def _pending_is_note_completion(self, pending: dict) -> bool:
+        if not isinstance(pending, dict):
+            return False
+        if (pending.get("pending_kind") or "") == "note_completion":
+            return True
+        if (
+            (pending.get("suggested_intent") or "") == "nota"
+            and pending.get("note_structured") is True
+        ):
+            return True
+        return False
+
+    def _open_note_pending(
+        self, raw: str
+    ) -> tuple[str, str, None, None]:
+        """Crea pending_action de nota vacía y pregunta."""
+        action = self._minimal_note_pending_payload(raw)
+        self._pending.save_pending_action(action)
+        logger.info(
+            "Pending nota mínima creada (raw=%r, missing=%s)",
+            raw[:80],
+            action.get("missing_fields"),
+        )
+        return (
+            "¿Qué título o contenido quieres guardar como nota?",
+            "ambiguo",
+            None,
+            None,
+        )
+
+    def _note_pending_question_for_missing(self, pending: dict[str, Any]) -> str:
+        title = (pending.get("title") or "").strip() if pending.get("title") else ""
+        if title:
+            return (
+                f"Perfecto. Tomo como título «{title}». "
+                "¿Qué contenido quieres guardar?"
+            )
+        return "¿Qué título o contenido quieres guardar como nota?"
+
+    @staticmethod
+    def _polish_user_content(text: str) -> str:
+        s = (text or "").strip()
+        if not s:
+            return s
+        s = re.sub(
+            r"^(eh|pues|bueno|este|emm+|ehh+|mmm+)\s*[,\.\s]+",
+            "",
+            s,
+            flags=re.IGNORECASE,
+        )
+        s = s.strip()
+        if not s:
+            return s
+        if s[0].islower():
+            s = s[0].upper() + s[1:]
+        if not s.endswith((".", "!", "?", "…")):
+            s += "."
+        return s
+
+    @staticmethod
+    def _capitalize_title(text: str) -> str:
+        s = (text or "").strip()
+        if not s:
+            return s
+        s = s.strip(" .,;:\"'«»")
+        if not s:
+            return ""
+        if s[0].islower():
+            s = s[0].upper() + s[1:]
+        return s
+
+    @staticmethod
+    def _infer_title_from_topic(text: str) -> Optional[str]:
+        """Si el texto es solo un TEMA, devuelve un título inferido. Si no, None."""
+        raw = (text or "").strip()
+        if not raw:
+            return None
+        norm = _strip_accents(raw.lower())
+        norm = re.sub(r"\s+", " ", norm).strip()
+        if not norm:
+            return None
+        # Patrones de tema: "una reflexion sobre X", "una idea sobre X", etc.
+        topic_patterns = [
+            (r"^una?\s+reflexi[oó]n\s+(?:sobre|acerca\s+de|de)\s+(.+)$", "Reflexión sobre {}"),
+            (r"^una?\s+idea\s+(?:sobre|acerca\s+de|de)\s+(.+)$", "Idea sobre {}"),
+            (r"^algo\s+(?:sobre|acerca\s+de|de)\s+(.+)$", "Nota sobre {}"),
+            (r"^una?\s+nota\s+(?:sobre|acerca\s+de|de)\s+(.+)$", "Nota sobre {}"),
+            (r"^un\s+apunte\s+(?:sobre|acerca\s+de|de)\s+(.+)$", "Apunte sobre {}"),
+        ]
+        # Usamos el texto original sin acentos quitados para no perder la grafía
+        # en el resultado, pero el match se hace sobre la versión normalizada.
+        for pat, tpl in topic_patterns:
+            m = re.match(pat, norm)
+            if m:
+                # Recuperar la porción equivalente del texto original.
+                start_idx = m.start(1)
+                # `start_idx` corresponde a `norm`; lo más seguro es ubicar el
+                # primer "sobre"/"acerca"/"de" en el texto original.
+                m2 = re.search(
+                    r"(sobre|acerca\s+de|de)\s+(.+)$",
+                    raw,
+                    flags=re.IGNORECASE,
+                )
+                tail = (m2.group(2).strip() if m2 else raw)
+                tail = tail.rstrip(" .,;")
+                if not tail:
+                    return None
+                return tpl.format(tail)
+        return None
+
+    @staticmethod
+    def _looks_like_topic_only(text: str) -> bool:
+        """Heurística: ¿es solo un TEMA (sin verbo / sin afirmación)?"""
+        raw = (text or "").strip()
+        if not raw:
+            return False
+        norm = _strip_accents(raw.lower())
+        for pref in _NOTE_TOPIC_PREFIXES:
+            if norm.startswith(pref):
+                return True
+        return False
+
+    def _local_note_structuring_fallback(
+        self, user_text: str, pending_note: Optional[dict[str, Any]]
+    ) -> Optional[dict[str, Any]]:
+        """Fallback determinista cuando GPT no responde.
+        No inventa contenido: solo detecta cancel, título+contenido explícitos,
+        tema/título o contenido literal."""
+        text = (user_text or "").strip()
+        if not text:
+            return None
+
+        norm = _strip_accents(text.lower()).strip()
+        # Cancelación.
+        if norm in {
+            "no",
+            "no.",
+            "cancela",
+            "cancelar",
+            "olvidalo",
+            "olvídalo",
+            "dejalo",
+            "déjalo",
+            "no lo guardes",
+            "no guardes",
+            "nada",
+        } or norm.startswith("no lo guardes") or norm.startswith("no guardes"):
+            return {
+                "intent": "cancel",
+                "title": None,
+                "content": None,
+                "confidence": 1.0,
+                "missing_fields": [],
+                "reason": "fallback local: cancelación literal",
+            }
+
+        # Título y contenido explícitos: "título: X. contenido: Y".
+        m = _NOTE_EXPLICIT_TITLE_RE.search(text)
+        if m:
+            title = self._capitalize_title(m.group(1).strip().rstrip(". "))
+            content_part = (m.group(2) or "").strip()
+            if not content_part:
+                cm = _NOTE_EXPLICIT_CONTENT_RE.search(text)
+                if cm:
+                    content_part = cm.group(1).strip()
+            if title and content_part:
+                return {
+                    "intent": "note_title_and_content",
+                    "title": title,
+                    "content": self._polish_user_content(content_part),
+                    "confidence": 0.95,
+                    "missing_fields": [],
+                    "reason": "fallback local: título+contenido explícitos",
+                }
+            if title and not content_part:
+                return {
+                    "intent": "note_title_only",
+                    "title": title,
+                    "content": None,
+                    "confidence": 0.9,
+                    "missing_fields": ["content"],
+                    "reason": "fallback local: título explícito sin contenido",
+                }
+
+        # Si la pending ya tiene title, asumimos que esto es CONTENIDO.
+        pending_title = ""
+        if isinstance(pending_note, dict):
+            pending_title = (pending_note.get("title") or "").strip()
+        if pending_title:
+            return {
+                "intent": "note_content",
+                "title": None,
+                "content": self._polish_user_content(text),
+                "confidence": 0.8,
+                "missing_fields": [],
+                "reason": "fallback local: pending con título → contenido",
+            }
+
+        # Si el mensaje parece un TEMA: inferimos título y NO contenido.
+        if self._looks_like_topic_only(text):
+            inferred = self._infer_title_from_topic(text)
+            if inferred:
+                return {
+                    "intent": "note_title_only",
+                    "title": self._capitalize_title(inferred),
+                    "content": None,
+                    "confidence": 0.75,
+                    "missing_fields": ["content"],
+                    "reason": "fallback local: tema detectado, título inferido",
+                }
+
+        # En caso de duda, preferimos pedir aclaración a inventar.
+        # Solo si el mensaje es razonablemente afirmativo y no parece un tema,
+        # devolvemos note_content con título inferido conservador.
+        words = re.findall(r"\w+", text)
+        if len(words) >= 6 and not self._looks_like_topic_only(text):
+            # Título conservador: primeras 6 palabras.
+            head = " ".join(words[:6])
+            inferred_title = self._capitalize_title(head)
+            return {
+                "intent": "note_content",
+                "title": inferred_title or None,
+                "content": self._polish_user_content(text),
+                "confidence": 0.55,
+                "missing_fields": [],
+                "reason": "fallback local: contenido sin título → inferido conservador",
+            }
+
+        return {
+            "intent": "needs_clarification",
+            "title": None,
+            "content": None,
+            "confidence": 0.0,
+            "missing_fields": ["title_or_content"],
+            "reason": "fallback local: no se pudo decidir",
+        }
+
+    def _apply_note_completion_updates(
+        self, pending: dict[str, Any], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        intent = (result.get("intent") or "").strip().lower()
+        new_title = (result.get("title") or "").strip() if result.get("title") else ""
+        new_content = (result.get("content") or "").strip() if result.get("content") else ""
+
+        merged: dict[str, Any] = dict(pending)
+        if intent == "note_title_only":
+            if new_title:
+                merged["title"] = new_title
+            merged["content"] = None
+        elif intent == "note_content":
+            if new_content:
+                merged["content"] = new_content
+            if new_title and not (merged.get("title") or "").strip():
+                merged["title"] = new_title
+        elif intent == "note_title_and_content":
+            if new_title:
+                merged["title"] = new_title
+            if new_content:
+                merged["content"] = new_content
+
+        missing: list[str] = []
+        if not (merged.get("title") or "").strip() and not (merged.get("content") or "").strip():
+            missing.append("title_or_content")
+        else:
+            if not (merged.get("content") or "").strip():
+                missing.append("content")
+        merged["missing_fields"] = missing
+        merged["pending_kind"] = "note_completion"
+        merged["suggested_intent"] = "nota"
+        merged["note_structured"] = True
+        return merged
+
+    def _save_pending_note_now(
+        self, pending: dict[str, Any]
+    ) -> tuple[str, str, dict, None]:
+        title = (pending.get("title") or "").strip()
+        content = (pending.get("content") or "").strip()
+        payload = {
+            "title": title or None,
+            "content": content or title,
+        }
+        self._pending.clear_pending_action()
+        label = title or content or "(sin título)"
+        logger.info(
+            "Nota estructurada guardada: title=%s content_len=%d",
+            (title or "")[:80],
+            len(content or ""),
+        )
+        return (f"He guardado la nota «{label}».", "nota", payload, None)
+
+    def _try_complete_pending_note(
+        self, raw: str, pending: dict[str, Any]
+    ) -> Optional[tuple[str, str, str | dict | None, str | None]]:
+        """Interpreta el mensaje como completado de la pending de nota.
+        Devuelve None solo si el mensaje no es procesable como tal."""
+        result = try_note_structuring(raw, pending)
+        if result is None:
+            result = self._local_note_structuring_fallback(raw, pending)
+        if result is None:
+            return None
+
+        intent = (result.get("intent") or "").strip().lower()
+        logger.info(
+            "Pending nota: try_note_structuring intent=%s conf=%.2f",
+            intent,
+            float(result.get("confidence", 0) or 0),
+        )
+
+        if intent == "cancel":
+            self._pending.clear_pending_action()
+            return ("De acuerdo, no lo guardo.", "consulta", None, None)
+
+        if intent == "other" or intent == "needs_clarification":
+            msg = self._note_pending_question_for_missing(pending)
+            return (msg, "ambiguo", None, None)
+
+        merged = self._apply_note_completion_updates(pending, result)
+        title = (merged.get("title") or "").strip()
+        content = (merged.get("content") or "").strip()
+
+        if title and content:
+            return self._save_pending_note_now(merged)
+
+        # Solo título → conservamos pending y pedimos contenido.
+        self._pending.save_pending_action(merged)
+        msg = self._note_pending_question_for_missing(merged)
+        return (msg, "ambiguo", None, None)
+
     def _unified_payload_from_event(
         self, raw: str, ev: dict[str, Any], confidence: float
     ) -> dict[str, Any]:
@@ -1229,15 +1693,39 @@ class AssistantEngine:
     def _unified_handle_note(
         self, raw: str, unified: dict[str, Any]
     ) -> tuple[str, str, str | dict | None, None]:
-        content = (unified.get("note") or {}).get("content") or ""
-        content = str(content).strip()
+        note = unified.get("note") or {}
+        content = str(note.get("content") or "").strip()
+        gpt_title = str(note.get("title") or "").strip() if note.get("title") else ""
         conf = float(unified.get("confidence", 0))
+
+        # v0.21.4d — Si GPT no devuelve contenido, abrimos pending estructurada
+        # de nota en lugar de pedir como consulta libre.
         if not content:
-            msg = (
-                unified.get("clarification_question")
-                or "¿Qué quieres que apunte como nota?"
+            action = self._minimal_note_pending_payload(raw)
+            self._pending.save_pending_action(action)
+            return (
+                "¿Qué título o contenido quieres guardar como nota?",
+                "ambiguo",
+                None,
+                None,
             )
-            return (msg, "consulta", None, None)
+
+        # v0.21.4d — Si el mensaje parece SOLO un tema/título (aunque GPT haya
+        # rellenado content), tratamos el texto como TÍTULO y pedimos contenido.
+        if self._looks_like_topic_only(raw):
+            inferred = self._infer_title_from_topic(raw) or self._capitalize_title(content)
+            pending = self._minimal_note_pending_payload(raw)
+            pending["title"] = self._capitalize_title(inferred or content)
+            pending["content"] = None
+            pending["missing_fields"] = ["content"]
+            self._pending.save_pending_action(pending)
+            return (
+                self._note_pending_question_for_missing(pending),
+                "ambiguo",
+                None,
+                None,
+            )
+
         if conf < 0.70:
             msg = (
                 unified.get("clarification_question")
@@ -1253,7 +1741,15 @@ class AssistantEngine:
                 }
             )
             return (msg, "ambiguo", None, None)
-        return (f"He guardado la nota «{content}».", "nota", content, None)
+
+        title = self._capitalize_title(gpt_title) if gpt_title else None
+        polished_content = self._polish_user_content(content)
+        payload: dict[str, Any] = {
+            "title": title or None,
+            "content": polished_content,
+        }
+        label = title or polished_content
+        return (f"He guardado la nota «{label}».", "nota", payload, None)
 
     def _unified_handle_task(
         self, raw: str, unified: dict[str, Any]
@@ -1625,6 +2121,9 @@ class AssistantEngine:
         # pregunta comprensiva (no la de GPT, que suele ser parcial).
         if _is_bare_calendar_intent(raw):
             return self._open_calendar_pending(raw)
+        # v0.21.4d — Salvavidas para notas: "quiero una nota" → pending nota.
+        if _is_bare_note_intent(raw):
+            return self._open_note_pending(raw)
         if _looks_like_calendar_intent(raw):
             action = self._minimal_calendar_pending_payload(raw)
             self._pending.save_pending_action(action)
@@ -1653,6 +2152,12 @@ class AssistantEngine:
                 "general_query con intención clara de calendario: pending mínima creada."
             )
             return self._open_calendar_pending(raw)
+        # v0.21.4d — Salvavidas equivalente para notas.
+        if _is_bare_note_intent(raw):
+            logger.info(
+                "general_query con intención clara de nota: pending mínima creada."
+            )
+            return self._open_note_pending(raw)
         reply = try_consult_response(raw)
         if reply:
             return (reply, "consulta", None, None)
@@ -1880,6 +2385,12 @@ class AssistantEngine:
         # Esto evita que GPT clasifique como general_query y pierda la intención.
         if _is_bare_calendar_intent(raw):
             return self._open_calendar_pending(raw)
+
+        # v0.21.4d — Si el mensaje es claramente "quiero una nota" / "apúntame una
+        # nota" sin tema ni contenido, abrimos una pending de nota mínima y
+        # pedimos título o contenido. No pasamos por GPT para evitar que invente.
+        if _is_bare_note_intent(raw):
+            return self._open_note_pending(raw)
 
         unified = try_structured_user_intent(
             raw,
