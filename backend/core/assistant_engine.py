@@ -1292,9 +1292,14 @@ class AssistantEngine:
         return out
 
     def _unified_pending_payload(self, raw: str, ev: dict[str, Any]) -> dict[str, Any]:
-        """Convierte calendar_event del contrato unificado en un pending_action enriquecido."""
+        """Convierte calendar_event del contrato unificado en un pending_action enriquecido.
+
+        v0.21.7b: si `title` viene vacío, se conserva como `None` (en vez de
+        rellenarse con "cita") para que `missing_fields` lo capture y el flujo
+        de completado pregunte por el título en el siguiente turno.
+        """
         title_raw = (ev.get("title") or "").strip()
-        title_eff = title_raw or "cita"
+        title_eff = title_raw or None
         payload: dict[str, Any] = {
             "original_text": raw,
             "suggested_intent": "calendario",
@@ -1860,6 +1865,25 @@ class AssistantEngine:
         conf = float(unified.get("confidence", 0))
 
         if not title:
+            # v0.21.7b — Si hay datos útiles (date/time/location/participants/description),
+            # NO devolvemos una pregunta suelta: abrimos pending de calendario enriquecida
+            # con los slots ya recogidos. Sin pending, el siguiente mensaje del usuario
+            # iría al motor unificado y, con un `focused_event_id` previo, podría
+            # interpretarse como `update_calendar_event` sobre otro evento.
+            description = (ev.get("description") or "").strip() if ev.get("description") else ""
+            has_useful = bool(
+                date_text or time_text or location or participants or description
+            )
+            if has_useful:
+                action = self._unified_pending_payload(raw, ev)
+                self._pending.save_pending_action(action)
+                logger.info(
+                    "v0.21.7b: create_calendar_event sin título con datos parciales; "
+                    "pending creada (missing=%s)",
+                    action.get("missing_fields"),
+                )
+                msg = self._calendar_pending_question_for_missing(action)
+                return (msg, "ambiguo", None, None)
             msg = (
                 unified.get("clarification_question")
                 or "¿Qué evento quieres anotar?"
@@ -3090,6 +3114,21 @@ class AssistantEngine:
     _PARTICIPANT_ARTICLE_RE = re.compile(
         r"^(el|la|los|las|al|del|un|una)\s+", flags=re.IGNORECASE
     )
+    # v0.21.7b — Verbos de acción típicos al principio de un completado, para
+    # inferir un título cuando el pending todavía no tiene uno.
+    _ACTION_VERB_RE = re.compile(
+        r"\b(?:voy\s+a|vamos\s+a|tengo\s+que|quiero|me\s+voy\s+a|me\s+toca)\s+"
+        r"(quedar|reunirme|comer|cenar|desayunar|tomar|hablar|"
+        r"llamar|recoger|llevar|visitar|ver(?:me|le|la|lo)?)\b",
+        flags=re.IGNORECASE,
+    )
+    _ACTION_VERB_NORMALIZATION = {
+        "reunirme": "reunión",
+        "verme": "ver",
+        "verle": "ver",
+        "verla": "ver",
+        "verlo": "ver",
+    }
 
     def _pending_calendar_needs_completion(self, pending: dict) -> bool:
         """True si la pending es de calendario y aún admite completado de datos.
@@ -3154,6 +3193,23 @@ class AssistantEngine:
         return ", ".join(parts_phr[:-1]) + " y " + parts_phr[-1]
 
     def _calendar_pending_question_for_missing(self, pending: dict) -> str:
+        # v0.21.7b — Si falta el título pero hay fecha y/u hora, preguntamos
+        # directamente por el título con contexto natural. Antes caíamos en
+        # "¿Algún dato más que añadir?", que no se entiende como petición de
+        # título.
+        missing = self._pending_calendar_missing_fields(pending)
+        date_t = (pending.get("date_text") or "").strip()
+        time_t = (pending.get("time_text") or "").strip()
+        if "title" in missing:
+            tt_disp = self._display_time_text(time_t, "") or time_t
+            if date_t and tt_disp:
+                return f"¿Qué título quieres para el evento de {date_t} a las {tt_disp}?"
+            if date_t:
+                return f"¿Qué título quieres para el evento de {date_t}?"
+            if tt_disp:
+                return f"¿Qué título quieres para el evento de las {tt_disp}?"
+            return "¿Qué título quieres para el evento?"
+
         summary = self._calendar_pending_missing_summary(pending)
         title = (pending.get("title") or "evento").strip() or "evento"
         if not summary:
@@ -3296,13 +3352,30 @@ class AssistantEngine:
             mins = m_time.group(2) or "00"
             time_text = f"{h}:{mins}"
 
-        if not (loc or participants or date_text or time_text):
+        # v0.21.7b — Si el pending no tiene título y el mensaje contiene un
+        # verbo de acción típico ("voy a quedar", "tengo que llamar", ...),
+        # inferimos un título corto. Si además hay participantes, lo
+        # convertimos en "quedar con Luis", "llamar a María", etc.
+        title_new: str | None = None
+        pending_has_title = bool((pending.get("title") or "").strip())
+        if not pending_has_title:
+            m_v = self._ACTION_VERB_RE.search(text)
+            if m_v:
+                verb = m_v.group(1).lower()
+                verb = self._ACTION_VERB_NORMALIZATION.get(verb, verb)
+                if participants:
+                    names = " y ".join(self._strip_participant_article(p) for p in participants)
+                    title_new = f"{verb} con {names}" if names else verb
+                else:
+                    title_new = verb
+
+        if not (loc or participants or date_text or time_text or title_new):
             return None
 
         return {
             "intent": "complete_pending_event",
             "updates": {
-                "title": None,
+                "title": title_new,
                 "date_text": date_text,
                 "time_text": time_text,
                 "location": loc,

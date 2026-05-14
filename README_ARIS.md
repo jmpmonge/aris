@@ -15,7 +15,7 @@ Documentación complementaria: **[Estado actual](docs/ESTADO_ACTUAL_ARIS.md)** �
 - **Notas y tareas (v0.6+)**: JSON + `GET`; listado en UI desde v0.7.
 - **Completar tareas (v0.8/v0.9)**: API y frontend.
 - **Borrar notas/tareas (v0.10/v0.11)** y **editar (v0.12/v0.13)**: API y frontend.
-- **Eventos (v0.14/v0.15; v0.21)**: almacenamiento local y listado en frontend. En **v0.21** un **motor de agenda GPT** (`try_agenda_intent_analysis`) clasifica crear/consultar/actualizar antes que la consulta general; los datos salen de **GET /events**; la UI detallada de campos es **v0.22**.
+- **Eventos (v0.14/v0.15; v0.21)**: almacenamiento local y listado en frontend. En **v0.21** un **motor estructurado unificado** (`try_structured_user_intent` + `try_resolve_calendar_query`, con `try_agenda_context_reasoning` para follow-ups y `try_complete_pending_calendar_event` para completar pendings) clasifica crear/consultar/actualizar bajo un contrato JSON cerrado; GPT general solo entra si la operación es `general_query`. Incluye síntesis de agenda, detección local de duplicados/solapamientos/sospechosos, smoke tests (`scripts/smoke_all.py`) y auditoría local no destructiva (`scripts/audit_events.py`). Los datos salen de **GET /events**; la UI detallada de campos es **v0.22**.
 - **`pending_action` (v0.17)**: confirmación inteligente de acciones ambiguas; el siguiente mensaje resuelve el pendiente antes que las reglas sueltas de keywords.
 - **`ui_hint` (v0.18)**: señal `confirm_rescue` para una botonera mínima **Guardar / Cancelar** solo cuando la respuesta al pendiente no se entiende con seguridad.
 - **Configuración**: fichero **`.env`** (plantilla **`.env.example`**); variables `OPENAI_API_KEY`, `OPENAI_MODEL`, `LOG_LEVEL`.

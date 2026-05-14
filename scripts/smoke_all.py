@@ -11,6 +11,7 @@ Salida esperada (cuando todo pasa):
     [OK] v0.21.4d structured notes
     [OK] v0.21.5  agenda synthesis
     [OK] v0.21.5b agenda review guard
+    [OK] v0.21.7b pending calendar missing title
 
 Si falla alguno, se muestra el nombre del script, código de salida y la salida
 completa, y `smoke_all.py` termina con código 1.
@@ -29,6 +30,7 @@ SUITES: list[tuple[str, str]] = [
     ("v0.21.4d structured notes", "smoke_v0214d.py"),
     ("v0.21.5  agenda synthesis", "smoke_v0215.py"),
     ("v0.21.5b agenda review guard", "smoke_v0215b.py"),
+    ("v0.21.7b pending calendar missing title", "smoke_v0217b.py"),
 ]
 
 
