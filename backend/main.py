@@ -57,3 +57,17 @@ def complete_task(task_id: str):
     if task is None:
         raise HTTPException(status_code=404, detail="Tarea no encontrada")
     return task
+
+
+@app.delete("/notes/{note_id}")
+def delete_note(note_id: str):
+    if not notes_store.delete_note(note_id):
+        raise HTTPException(status_code=404, detail="Nota no encontrada")
+    return {"status": "deleted", "id": note_id}
+
+
+@app.delete("/tasks/{task_id}")
+def delete_task(task_id: str):
+    if not tasks_store.delete_task(task_id):
+        raise HTTPException(status_code=404, detail="Tarea no encontrada")
+    return {"status": "deleted", "id": task_id}

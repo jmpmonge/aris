@@ -54,3 +54,11 @@ class TasksStore:
                 self._save(items)
                 return t
         return None
+
+    def delete_task(self, task_id: str) -> bool:
+        items = self._load()
+        kept = [t for t in items if t.get("id") != task_id]
+        if len(kept) == len(items):
+            return False
+        self._save(kept)
+        return True

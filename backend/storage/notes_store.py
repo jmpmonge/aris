@@ -44,3 +44,11 @@ class NotesStore:
 
     def get_notes(self) -> list:
         return self._load()
+
+    def delete_note(self, note_id: str) -> bool:
+        items = self._load()
+        kept = [n for n in items if n.get("id") != note_id]
+        if len(kept) == len(items):
+            return False
+        self._save(kept)
+        return True
