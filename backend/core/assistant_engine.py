@@ -13,8 +13,12 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 load_dotenv(_REPO_ROOT / ".env")
 
 from backend.core.openai_client import (
+    DEFAULT_USER_ID,
+    build_agenda_context_packet,
+    try_agenda_context_reasoning,
     try_agenda_intent_analysis,
     try_calendar_event_extraction,
+    try_complete_pending_calendar_event,
     try_consult_response,
     try_pending_reply_analysis,
     try_resolve_calendar_query,
@@ -180,6 +184,199 @@ _CLARIFY_PENDING_REPLY = (
 
 
 UI_HINT_CONFIRM_RESCUE = "confirm_rescue"
+
+
+# v0.21.3 — Detección de mensajes contextuales sobre una respuesta previa de agenda.
+# Tokens normalizados (sin acentos, minúsculas). Coincidencia por *prefijo* para cubrir
+# variantes como "reestructúramelo", "reestructúralo", "reestructura", etc.
+_AGENDA_FOLLOWUP_TOKEN_PREFIXES: tuple[str, ...] = (
+    "reestructur",
+    "estructur",
+    "ordena",
+    "ordename",
+    "ordenam",
+    "ordenalo",
+    "resum",
+    "explica",
+    "explicam",
+    "aclar",
+    "agrup",
+    "duplic",
+    "prioriz",
+    "revis",
+    "organiza",
+    "organizam",
+    "simplifi",
+    "ponlo",
+    "hazlo",
+    "rehazlo",
+)
+
+# Frases multi-palabra que también disparan follow-up.
+_AGENDA_FOLLOWUP_PHRASES: tuple[str, ...] = (
+    "quita duplicados",
+    "quita los duplicados",
+    "sin duplicados",
+    "no lo entiendo",
+    "no entiendo",
+    "que significa",
+    "que significa eso",
+    "hazlo mas claro",
+    "ponlo claro",
+    "ponlo en claro",
+    "hazlo mejor",
+    "explicalo mejor",
+)
+
+
+# v0.21.4b — Detección de intención de calendario en mensajes mínimos / vagos.
+# El motor unificado puede clasificar "agéndame una cita para" como needs_clarification;
+# en ese caso debemos crear una pending mínima de calendario.
+_CALENDAR_INTENT_WORDS: tuple[str, ...] = (
+    "cita",
+    "citame",
+    "agenda",
+    "agendame",
+    "agendamela",
+    "agendar",
+    "reunion",
+    "evento",
+    "encuentro",
+    "programa",
+    "programame",
+    "programar",
+    "anotame una cita",
+    "anota una cita",
+    "guardame una cita",
+    "guarda una cita",
+    "apuntame una cita",
+    "apunta una cita",
+)
+
+
+def _looks_like_calendar_intent(text: str) -> bool:
+    if not text:
+        return False
+    t = _strip_accents(text.lower())
+    t = re.sub(r"[^\w\s]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return False
+    return any(w in t for w in _CALENDAR_INTENT_WORDS)
+
+
+# v0.21.4b — Patrones simples para extraer fecha/hora en el fallback local.
+_DAY_HINTS_RE = re.compile(
+    r"(?:^|\W)((?:el|este|esta|para\s+(?:el|la))\s+)?"
+    r"(hoy|ma[nñ]ana|pasado\s+ma[nñ]ana|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)"
+    r"(?=\W|$)",
+    flags=re.IGNORECASE,
+)
+_TIME_HINTS_RE = re.compile(
+    r"\ba\s+las?\s+(\d{1,2})(?:[:.](\d{2}))?\b",
+    flags=re.IGNORECASE,
+)
+
+
+# v0.21.4c — Detección estricta: el usuario quiere agendar PERO no aporta datos.
+# Sirve para interceptar antes del motor unificado y no perder la intención si
+# GPT clasifica el mensaje como general_query o pregunta de aclaración.
+_CALENDAR_ACTION_VERBS: tuple[str, ...] = (
+    "agenda",
+    "agendame",
+    "agendamela",
+    "agendamelo",
+    "agendar",
+    "anota",
+    "anotame",
+    "apunta",
+    "apuntame",
+    "guarda",
+    "guardame",
+    "programa",
+    "programame",
+    "programar",
+    "ponme",
+    "ponme una",
+    "metele",
+)
+_CALENDAR_NOUNS: tuple[str, ...] = (
+    "cita",
+    "reunion",
+    "evento",
+    "encuentro",
+    "agenda",
+)
+
+
+def _looks_like_calendar_action(text: str) -> bool:
+    """Más estricto que `_looks_like_calendar_intent`: requiere verbo + sustantivo
+    o un verbo específico de agenda (agéndame/agendar)."""
+    if not text:
+        return False
+    t = _strip_accents(text.lower())
+    t = re.sub(r"[^\w\s]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    if not t:
+        return False
+    tokens = t.split()
+    if not tokens:
+        return False
+    # Verbo de agendar por sí solo es suficiente.
+    if any(tok.startswith("agenda") or tok.startswith("agendam") for tok in tokens):
+        return True
+    if any(tok in ("agendar", "agendalo", "agendamela", "agendamelo") for tok in tokens):
+        return True
+    if any(tok.startswith("programa") for tok in tokens) and any(n in t for n in _CALENDAR_NOUNS):
+        return True
+    # Verbo de guardar/anotar/apuntar + sustantivo de calendario.
+    short_verbs = ("anota", "anotame", "apunta", "apuntame", "guarda", "guardame", "ponme", "metele")
+    if any(tok in short_verbs or tok.startswith("anotam") or tok.startswith("apuntam") or tok.startswith("guardam") for tok in tokens):
+        if any(n in t for n in _CALENDAR_NOUNS):
+            return True
+    return False
+
+
+def _is_bare_calendar_intent(text: str) -> bool:
+    """True si el mensaje es claramente «agéndame una cita» (sin fecha, hora, persona ni lugar)."""
+    if not _looks_like_calendar_action(text):
+        return False
+    raw = text or ""
+    if _DAY_HINTS_RE.search(raw):
+        return False
+    if _TIME_HINTS_RE.search(raw):
+        return False
+    if re.search(r"\bcon\s+\S", raw, flags=re.IGNORECASE):
+        return False
+    if re.search(r"\ben\s+\S", raw, flags=re.IGNORECASE):
+        return False
+    return True
+
+
+def _is_agenda_followup_message(text: str) -> bool:
+    """True si el mensaje parece pedir reestructurar/resumir/aclarar la última respuesta de agenda."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    norm = _strip_accents(raw.lower())
+    norm = re.sub(r"[^\w\s]+", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm:
+        return False
+
+    for phrase in _AGENDA_FOLLOWUP_PHRASES:
+        if phrase in norm:
+            return True
+
+    tokens = norm.split()
+    if not tokens:
+        return False
+    # Mensajes cortos (1–4 palabras) suelen ser follow-ups; igualmente comprobamos por prefijos.
+    for tok in tokens:
+        for pref in _AGENDA_FOLLOWUP_TOKEN_PREFIXES:
+            if tok.startswith(pref):
+                return True
+    return False
 
 
 class AssistantEngine:
@@ -812,6 +1009,14 @@ class AssistantEngine:
         preview = str(pending.get("clean_content") or pending.get("original_text") or "")
         logger.debug("pending clean_content preview: %.120s", preview)
 
+        # v0.21.4 — Si la pending es de calendario con campos críticos faltantes,
+        # interpretamos el mensaje como completado del evento antes que como
+        # confirmación/cancelación genérica.
+        if self._pending_calendar_needs_completion(pending):
+            handled = self._try_complete_pending_calendar(raw, pending)
+            if handled is not None:
+                return handled
+
         resolved = resolve_pending_reply(raw, pending)
         category = resolved["decision"]
         logger.info(
@@ -928,11 +1133,14 @@ class AssistantEngine:
 
     def _unified_pending_payload(self, raw: str, ev: dict[str, Any]) -> dict[str, Any]:
         """Convierte calendar_event del contrato unificado en un pending_action enriquecido."""
-        return {
+        title_raw = (ev.get("title") or "").strip()
+        title_eff = title_raw or "cita"
+        payload: dict[str, Any] = {
             "original_text": raw,
             "suggested_intent": "calendario",
-            "clean_content": str(ev.get("title") or "").strip() or raw,
-            "title": ev.get("title"),
+            "pending_kind": "calendar_event_completion",
+            "clean_content": title_raw or raw,
+            "title": title_eff,
             "date_text": ev.get("date_text"),
             "time_text": ev.get("time_text"),
             "location": ev.get("location"),
@@ -944,6 +1152,31 @@ class AssistantEngine:
             "created_at": _utc_iso(),
             "calendar_structured": True,
         }
+        payload["missing_fields"] = self._pending_calendar_missing_fields(payload)
+        return payload
+
+    def _minimal_calendar_pending_payload(self, raw: str) -> dict[str, Any]:
+        """Crea una pending_action mínima de calendario para mensajes vagos
+        del tipo "agéndame una cita para". v0.21.4b."""
+        payload: dict[str, Any] = {
+            "original_text": raw,
+            "suggested_intent": "calendario",
+            "pending_kind": "calendar_event_completion",
+            "clean_content": "cita",
+            "title": "cita",
+            "date_text": None,
+            "time_text": None,
+            "location": None,
+            "description": None,
+            "participants": [],
+            "duration_minutes": None,
+            "confidence": None,
+            "missing_fields": [],
+            "created_at": _utc_iso(),
+            "calendar_structured": True,
+        }
+        payload["missing_fields"] = self._pending_calendar_missing_fields(payload)
+        return payload
 
     def _unified_payload_from_event(
         self, raw: str, ev: dict[str, Any], confidence: float
@@ -1096,11 +1329,19 @@ class AssistantEngine:
 
         # A. Sin día: nunca guardar.
         if not date_text:
-            msg = (
-                unified.get("clarification_question")
-                or f"¿Qué día es «{title}»?"
-            )
             self._pending.save_pending_action(self._unified_pending_payload(raw, ev))
+            # v0.21.4b/c — Pregunta comprensiva (propia, no la de GPT) cuando además
+            # faltan hora y lugar/persona y el título es genérico. Evita preguntas
+            # parciales tipo "¿Para cuándo deseas agendar la cita?".
+            generic = self._is_generic_calendar_title(title)
+            wide_open = generic and not time_text and not location and not participants
+            if wide_open:
+                msg = f"¿Para qué día, a qué hora y con quién o dónde es la {title}?"
+            else:
+                msg = (
+                    unified.get("clarification_question")
+                    or f"¿Qué día es «{title}»?"
+                )
             return (msg, "ambiguo", None, None)
 
         # B. Sin hora: si parece cita/reunión/visita, pedir hora.
@@ -1175,6 +1416,12 @@ class AssistantEngine:
     ) -> tuple[str, str, None, None]:
         all_ev = self._events.get_events()
         if not all_ev:
+            self._save_agenda_context(
+                last_operation="query_calendar",
+                last_topic=raw[:120],
+                last_answer_summary="No hay eventos guardados.",
+                candidate_events=[],
+            )
             return (
                 "No tienes eventos guardados en la agenda local.",
                 "consulta",
@@ -1200,6 +1447,12 @@ class AssistantEngine:
             reply = self._agenda_reply_day_list(raw, matched, label)
             if matched and matched[-1].get("id"):
                 self._events.set_focused_event_id(str(matched[-1]["id"]))
+            self._save_agenda_context(
+                last_operation="query_calendar",
+                last_topic=f"eventos de {label}",
+                last_answer_summary=reply,
+                candidate_events=matched,
+            )
             return (reply, "consulta", None, None)
 
         # 2. Construir candidatos: foco/último/búsqueda.
@@ -1243,48 +1496,74 @@ class AssistantEngine:
                 if sid:
                     self._events.set_focused_event_id(str(sid))
                 ans = resolved.get("answer") or "No tengo más información."
+                self._save_agenda_context(
+                    last_operation="query_calendar",
+                    last_topic=raw[:120],
+                    last_answer_summary=ans,
+                    candidate_events=candidates,
+                )
                 return (ans, "consulta", None, None)
             if result == "multiple_matches":
                 ans = resolved.get("answer") or self._agenda_reply_multiple_clarify(
                     candidates
                 )
+                self._save_agenda_context(
+                    last_operation="query_calendar",
+                    last_topic=raw[:120],
+                    last_answer_summary=ans,
+                    candidate_events=candidates,
+                )
                 return (ans, "consulta", None, None)
             if result == "not_found":
-                return (
-                    resolved.get("answer") or "No encuentro ese evento en tu agenda local.",
-                    "consulta",
-                    None,
-                    None,
+                ans = resolved.get("answer") or "No encuentro ese evento en tu agenda local."
+                self._save_agenda_context(
+                    last_operation="query_calendar",
+                    last_topic=raw[:120],
+                    last_answer_summary=ans,
+                    candidate_events=candidates,
                 )
+                return (ans, "consulta", None, None)
             if result == "needs_clarification":
-                return (
-                    resolved.get("answer") or "¿Puedes concretar a qué evento te refieres?",
-                    "consulta",
-                    None,
-                    None,
+                ans = resolved.get("answer") or "¿Puedes concretar a qué evento te refieres?"
+                self._save_agenda_context(
+                    last_operation="query_calendar",
+                    last_topic=raw[:120],
+                    last_answer_summary=ans,
+                    candidate_events=candidates,
                 )
+                return (ans, "consulta", None, None)
 
         # Fallback local determinista si OpenAI no responde.
         if not candidates:
-            return (
-                "No encuentro ese evento en tu agenda local.",
-                "consulta",
-                None,
-                None,
+            ans = "No encuentro ese evento en tu agenda local."
+            self._save_agenda_context(
+                last_operation="query_calendar",
+                last_topic=raw[:120],
+                last_answer_summary=ans,
+                candidate_events=[],
             )
+            return (ans, "consulta", None, None)
         if len(candidates) > 1:
-            return (
-                self._agenda_reply_multiple_clarify(candidates),
-                "consulta",
-                None,
-                None,
+            ans = self._agenda_reply_multiple_clarify(candidates)
+            self._save_agenda_context(
+                last_operation="query_calendar",
+                last_topic=raw[:120],
+                last_answer_summary=ans,
+                candidate_events=candidates,
             )
+            return (ans, "consulta", None, None)
         target = candidates[0]
         if target.get("id"):
             self._events.set_focused_event_id(str(target["id"]))
         field = self._map_requested_field(raw, {"requested_field": cq.get("requested_field")})
         last_ref = self._references_last_event(raw)
         reply = self._reply_query_with_field(raw, target, field, last_ref=last_ref)
+        self._save_agenda_context(
+            last_operation="query_calendar",
+            last_topic=raw[:120],
+            last_answer_summary=reply,
+            candidate_events=[target],
+        )
         return (reply, "consulta", None, None)
 
     def _unified_handle_calendar_update(
@@ -1328,11 +1607,35 @@ class AssistantEngine:
         if not updated:
             return ("No he podido actualizar ese evento.", "consulta", None, None)
         self._events.set_focused_event_id(str(updated["id"]))
-        return (self._updated_event_ack(updated, raw), "consulta", None, None)
+        ack = self._updated_event_ack(updated, raw)
+        self._save_agenda_context(
+            last_operation="update_calendar_event",
+            last_topic=raw[:120],
+            last_answer_summary=ack,
+            candidate_events=[updated],
+            focused_event_id=str(updated["id"]),
+        )
+        return (ack, "consulta", None, None)
 
     def _unified_handle_clarification(
         self, raw: str, unified: dict[str, Any]
-    ) -> tuple[str, str, None, None]:
+    ) -> tuple[str, str, str | dict | None, str | None]:
+        # v0.21.4b/c — Si el mensaje tiene clara intención de calendario, no
+        # perdemos el hilo: guardamos una pending mínima y usamos SIEMPRE la
+        # pregunta comprensiva (no la de GPT, que suele ser parcial).
+        if _is_bare_calendar_intent(raw):
+            return self._open_calendar_pending(raw)
+        if _looks_like_calendar_intent(raw):
+            action = self._minimal_calendar_pending_payload(raw)
+            self._pending.save_pending_action(action)
+            logger.info(
+                "needs_clarification + intención de calendario: pending mínima creada "
+                "(pending_kind=calendar_event_completion, missing=%s)",
+                action.get("missing_fields"),
+            )
+            msg = self._calendar_pending_question_for_missing(action)
+            return (msg, "ambiguo", None, None)
+
         msg = (
             unified.get("clarification_question")
             or "¿Puedes concretar un poco más?"
@@ -1341,11 +1644,35 @@ class AssistantEngine:
 
     def _unified_handle_general(
         self, raw: str, unified: dict[str, Any]
-    ) -> tuple[str, str, None, None]:
+    ) -> tuple[str, str, str | dict | None, str | None]:
+        # v0.21.4c — Salvavidas: si el motor unificado declara general_query pero
+        # el mensaje es claramente "agéndame una cita" sin datos, no caemos a GPT
+        # general; abrimos pending de calendario y preguntamos lo que falta.
+        if _is_bare_calendar_intent(raw):
+            logger.info(
+                "general_query con intención clara de calendario: pending mínima creada."
+            )
+            return self._open_calendar_pending(raw)
         reply = try_consult_response(raw)
         if reply:
             return (reply, "consulta", None, None)
         return (self._CONSULTA_LOCAL, "consulta", None, None)
+
+    def _open_calendar_pending(
+        self, raw: str
+    ) -> tuple[str, str, None, None]:
+        """Abre una pending_action mínima de calendario y devuelve la pregunta
+        comprensiva. Compartido por la intercepción temprana y el salvavidas
+        post-motor."""
+        action = self._minimal_calendar_pending_payload(raw)
+        self._pending.save_pending_action(action)
+        logger.info(
+            "Pending calendario mínima creada (raw=%r, missing=%s)",
+            raw[:80],
+            action.get("missing_fields"),
+        )
+        msg = self._calendar_pending_question_for_missing(action)
+        return (msg, "ambiguo", None, None)
 
     def _dispatch_unified_motor(
         self, raw: str, unified: dict[str, Any]
@@ -1365,7 +1692,195 @@ class AssistantEngine:
             return self._unified_handle_clarification(raw, unified)
         return self._unified_handle_general(raw, unified)
 
+    # ------------------------------------------------------------------
+    # v0.21.3 — Helpers de contexto operativo de agenda (follow-ups).
+    # ------------------------------------------------------------------
+
+    def _save_agenda_context(
+        self,
+        *,
+        last_operation: str,
+        last_topic: str | None,
+        last_answer_summary: str,
+        candidate_events: list[dict[str, Any]] | None = None,
+        focused_event_id: str | None = None,
+    ) -> None:
+        cand_ids = [
+            str(e.get("id"))
+            for e in (candidate_events or [])
+            if isinstance(e, dict) and e.get("id")
+        ]
+        fe_id = focused_event_id
+        if fe_id is None:
+            fe_id = self._events.get_focused_event_id()
+        try:
+            self._events.set_last_agenda_context(
+                user_id=DEFAULT_USER_ID,
+                last_operation=last_operation,
+                last_topic=last_topic,
+                last_answer_summary=last_answer_summary,
+                candidate_event_ids=cand_ids,
+                focused_event_id=fe_id,
+            )
+            logger.debug(
+                "agenda_context guardado: op=%s candidatos=%d focused=%s",
+                last_operation,
+                len(cand_ids),
+                bool(fe_id),
+            )
+        except Exception:
+            logger.exception("No se pudo guardar last_agenda_context")
+
+    def _agenda_followup_candidate_events(
+        self, ctx: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for eid in ctx.get("candidate_event_ids") or []:
+            sid = str(eid).strip()
+            if not sid or sid in seen:
+                continue
+            ev = self._events.get_event_by_id(sid)
+            if ev and not EventsStore.is_question_like(ev):
+                seen.add(sid)
+                out.append(ev)
+        if not out:
+            # Respaldo: cola de la agenda (eventos más recientes), saltando preguntas guardadas.
+            for ev in (self._events.get_events() or [])[-8:]:
+                if isinstance(ev, dict) and not EventsStore.is_question_like(ev):
+                    sid = str(ev.get("id") or "")
+                    if sid and sid not in seen:
+                        seen.add(sid)
+                        out.append(ev)
+        return out
+
+    def _handle_agenda_followup(
+        self, raw: str
+    ) -> tuple[str, str, str | dict | None, str | None] | None:
+        """
+        Maneja un follow-up del usuario sobre la última respuesta de agenda.
+        Devuelve la respuesta lista o None si decide no responder por esta vía.
+        """
+        ctx = self._events.get_last_agenda_context(user_id=DEFAULT_USER_ID)
+        if not ctx:
+            logger.info("Follow-up de agenda detectado, pero NO hay contexto reciente.")
+            return (
+                "No tengo una respuesta de agenda reciente que reestructurar. "
+                "¿Quieres que revise tu agenda?",
+                "consulta",
+                None,
+                None,
+            )
+
+        candidates = self._agenda_followup_candidate_events(ctx)
+        focused = self._events.get_focused_event()
+        last_agenda_context = {
+            "last_operation": ctx.get("last_operation"),
+            "last_topic": ctx.get("last_topic"),
+            "last_answer_summary": ctx.get("last_answer_summary"),
+            "has_pending_action": False,  # llegamos aquí solo si no hay pending_action.
+        }
+
+        packet = build_agenda_context_packet(
+            user_text=raw,
+            events=candidates,
+            focused_event=focused,
+            last_agenda_context=last_agenda_context,
+            user_id=ctx.get("user_id") or DEFAULT_USER_ID,
+        )
+        logger.info(
+            "Follow-up de agenda: enviando ficha (candidatos=%d, focused=%s)",
+            len(candidates),
+            bool(focused),
+        )
+
+        result = try_agenda_context_reasoning(packet)
+        if result is None:
+            logger.warning(
+                "Follow-up de agenda: GPT no disponible o respuesta inválida; "
+                "respuesta prudente."
+            )
+            return (
+                "Por ahora no puedo reestructurar esa respuesta. "
+                "¿Quieres que vuelva a consultar tu agenda?",
+                "consulta",
+                None,
+                None,
+            )
+
+        op = result["operation"]
+        answer = (result.get("answer") or "").strip()
+        logger.info(
+            "Follow-up de agenda: operation=%s conf=%.2f",
+            op,
+            float(result.get("confidence", 0)),
+        )
+
+        if op == "not_calendar":
+            logger.info("Follow-up de agenda: GPT declara not_calendar; flujo normal.")
+            return None
+
+        if op in ("restructure_agenda", "summarize_agenda"):
+            if not answer:
+                answer = (
+                    "He revisado tu agenda reciente y agrupado posibles duplicados. "
+                    "¿Quieres que te diga cuál revisar primero?"
+                )
+            # Si GPT detecta duplicados/conflictos y no hay pregunta, sugerimos revisar.
+            extras = result.get("detected_groups") or result.get("conflicts") or []
+            if extras and "?" not in answer:
+                answer = answer.rstrip(".") + ". ¿Quieres que revisemos cuál debe quedar?"
+            self._save_agenda_context(
+                last_operation=op,
+                last_topic=ctx.get("last_topic"),
+                last_answer_summary=answer,
+                candidate_events=candidates,
+            )
+            return (answer, "consulta", None, None)
+
+        if op == "ask_clarification":
+            msg = answer or "¿Puedes concretar qué te gustaría que ajuste de tu agenda?"
+            return (msg, "consulta", None, None)
+
+        if op == "request_more_data":
+            req = (result.get("data_request") or "").strip()
+            missing = result.get("missing_fields") or []
+            base = answer or "Necesito un detalle más para reestructurar tu agenda."
+            if req:
+                base = base.rstrip(".") + f". {req}"
+            elif missing:
+                base = base.rstrip(".") + " (" + ", ".join(missing) + ")"
+            return (base, "consulta", None, None)
+
+        # query_agenda, update_event, create_event u otras dentro del esquema:
+        # en v0.21.3 NO ejecutamos cambios desde este flujo. Si hay answer, la
+        # devolvemos como resumen prudente; si no, derivamos al flujo normal.
+        if answer:
+            return (answer, "consulta", None, None)
+        logger.info(
+            "Follow-up de agenda: operación %s sin answer; se delega al flujo normal.",
+            op,
+        )
+        return None
+
+    # ------------------------------------------------------------------
+
     def _process_fresh(self, raw: str) -> tuple[str, str, str | dict | None, str | None]:
+        # v0.21.3 — Antes del motor unificado, intercepta follow-ups de agenda
+        # ("reestructúramelo", "ordénamelo", "resúmelo", "quita duplicados", etc.).
+        if _is_agenda_followup_message(raw):
+            logger.info("Mensaje contextual de agenda detectado: %r", raw[:80])
+            followup = self._handle_agenda_followup(raw)
+            if followup is not None:
+                return followup
+
+        # v0.21.4c — Si el mensaje es claramente "agéndame una cita" pero no aporta
+        # fecha, hora, persona ni lugar, NO consultamos GPT: creamos una pending
+        # mínima de calendario y preguntamos lo que falta de forma comprensiva.
+        # Esto evita que GPT clasifique como general_query y pierda la intención.
+        if _is_bare_calendar_intent(raw):
+            return self._open_calendar_pending(raw)
+
         unified = try_structured_user_intent(
             raw,
             self._unified_candidates(raw),
@@ -1596,6 +2111,391 @@ class AssistantEngine:
         )
         reply = self._calendar_pending_question(cal)
         return (reply, "ambiguo", None, None)
+
+    # ------------------------------------------------------------------
+    # v0.21.4 — Completado de pending_action de calendario.
+    # ------------------------------------------------------------------
+
+    _LOCAL_CONFIRM_TOKENS = frozenset(
+        {"si", "vale", "correcto", "confirmo", "adelante", "guardalo", "guardalo ya"}
+    )
+    _LOCAL_CANCEL_TOKENS = frozenset(
+        {"no", "cancelar", "cancela", "olvidalo", "dejalo", "no lo guardes"}
+    )
+    _PARTICIPANT_ARTICLE_RE = re.compile(
+        r"^(el|la|los|las|al|del|un|una)\s+", flags=re.IGNORECASE
+    )
+
+    def _pending_calendar_needs_completion(self, pending: dict) -> bool:
+        """True si la pending es de calendario y aún admite completado de datos.
+
+        v0.21.4b: NO depende de `_pending_is_rich_calendar`; cualquier pending de
+        calendario con `pending_kind == "calendar_event_completion"` o con campos
+        críticos vacíos o con título genérico se considera completable.
+        """
+        if not isinstance(pending, dict):
+            return False
+        if pending.get("suggested_intent") != "calendario":
+            return False
+        if pending.get("pending_kind") == "calendar_event_completion":
+            return True
+        if self._pending_calendar_missing_fields(pending):
+            return True
+        title = (pending.get("title") or "").strip()
+        if title and self._is_generic_calendar_title(title):
+            return True
+        return False
+
+    def _pending_calendar_missing_fields(self, pending: dict) -> list[str]:
+        """Devuelve la lista de campos críticos que faltan para poder guardar el evento."""
+        missing: list[str] = []
+        title = (pending.get("title") or "").strip()
+        date_t = (pending.get("date_text") or "").strip()
+        time_t = (pending.get("time_text") or "").strip()
+        loc = (pending.get("location") or "").strip()
+        parts = pending.get("participants")
+        has_parts = isinstance(parts, list) and len(parts) > 0
+
+        if not title:
+            missing.append("title")
+        if not date_t:
+            missing.append("date_text")
+        if not time_t:
+            missing.append("time_text")
+        # Título genérico (cita/reunión/evento/encuentro) exige location o participantes.
+        if title and self._is_generic_calendar_title(title) and not loc and not has_parts:
+            missing.append("participants_or_location")
+        return missing
+
+    def _calendar_pending_missing_summary(self, pending: dict) -> str:
+        """Texto natural en plural con los campos que faltan, p. ej.:
+        "para qué día, a qué hora y con quién o dónde"."""
+        parts_phr: list[str] = []
+        if not (pending.get("date_text") or "").strip():
+            parts_phr.append("para qué día")
+        if not (pending.get("time_text") or "").strip():
+            parts_phr.append("a qué hora")
+        title = (pending.get("title") or "").strip()
+        if title and self._is_generic_calendar_title(title):
+            participants = pending.get("participants") or []
+            has_parts = isinstance(participants, list) and len(participants) > 0
+            has_loc = bool((pending.get("location") or "").strip())
+            if not has_parts and not has_loc:
+                parts_phr.append("con quién o dónde")
+        if not parts_phr:
+            return ""
+        if len(parts_phr) == 1:
+            return parts_phr[0]
+        return ", ".join(parts_phr[:-1]) + " y " + parts_phr[-1]
+
+    def _calendar_pending_question_for_missing(self, pending: dict) -> str:
+        summary = self._calendar_pending_missing_summary(pending)
+        title = (pending.get("title") or "evento").strip() or "evento"
+        if not summary:
+            return "¿Algún dato más que añadir?"
+        cap = summary[0].upper() + summary[1:]
+        if self._is_generic_calendar_title(title):
+            return f"¿{cap} es la {title}?"
+        return f"¿{cap} es «{title}»?"
+
+    def _calendar_pending_premature_confirm_msg(self, pending: dict) -> str:
+        """Mensaje cuando el usuario confirma sin completar lo mínimo."""
+        summary = self._calendar_pending_missing_summary(pending)
+        title = (pending.get("title") or "evento").strip() or "evento"
+        if not summary:
+            return "Hace falta un detalle antes de guardar. ¿Algún dato más?"
+        if self._is_generic_calendar_title(title):
+            return f"Necesito saber {summary} es la {title}."
+        return f"Necesito saber {summary} es «{title}»."
+
+    def _strip_participant_article(self, name: str) -> str:
+        s = (name or "").strip()
+        if not s:
+            return s
+        return self._PARTICIPANT_ARTICLE_RE.sub("", s, count=1).strip()
+
+    def _strip_location_article(self, loc: str) -> str:
+        s = (loc or "").strip()
+        if not s:
+            return s
+        return self._PARTICIPANT_ARTICLE_RE.sub("", s, count=1).strip()
+
+    def _format_participants(self, participants: list[Any]) -> str:
+        names = [str(p).strip() for p in (participants or []) if str(p).strip()]
+        if not names:
+            return ""
+        if len(names) == 1:
+            return names[0]
+        return ", ".join(names[:-1]) + " y " + names[-1]
+
+    def _merge_participants(
+        self, existing: list[Any], new: list[Any]
+    ) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for p in (existing or []) + (new or []):
+            s = str(p).strip()
+            if not s:
+                continue
+            key = _strip_accents(s.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(s)
+        return out
+
+    def _polish_title_with_participants(
+        self, title: str, participants: list[Any]
+    ) -> str:
+        if not title or not self._is_generic_calendar_title(title):
+            return title or "Evento"
+        cleaned = [self._strip_participant_article(str(p)) for p in (participants or [])]
+        cleaned = [c for c in cleaned if c]
+        if not cleaned:
+            return title
+        return f"{title} con {' y '.join(cleaned)}"
+
+    def _local_complete_pending_fallback(
+        self, raw: str, pending: dict
+    ) -> dict[str, Any] | None:
+        """
+        Fallback determinista mínimo cuando GPT no está disponible.
+
+        Cubre patrones obvios: "sí"/"no" exactos, frases con "en X" / "con X",
+        y extracción simple de fecha/hora (v0.21.4b).
+
+        Devuelve estructura compatible con `try_complete_pending_calendar_event`.
+        """
+        norm = _normalize_exact_local_reply(raw)
+        if not norm:
+            return None
+
+        if norm in self._LOCAL_CONFIRM_TOKENS:
+            return {
+                "intent": "confirm",
+                "updates": {
+                    "title": None, "date_text": None, "time_text": None,
+                    "location": None, "participants": [],
+                    "description": None, "duration_minutes": None,
+                },
+                "confidence": 0.95,
+                "missing_fields": [],
+                "reason": "local exact confirm",
+            }
+        if norm in self._LOCAL_CANCEL_TOKENS:
+            return {
+                "intent": "cancel",
+                "updates": {
+                    "title": None, "date_text": None, "time_text": None,
+                    "location": None, "participants": [],
+                    "description": None, "duration_minutes": None,
+                },
+                "confidence": 0.95,
+                "missing_fields": [],
+                "reason": "local exact cancel",
+            }
+
+        # Preservamos mayúsculas (Luis, María, etc.) para que el título quede natural.
+        text = (raw or "").strip()
+        loc: str | None = None
+        participants: list[str] = []
+
+        # "con <persona>" hasta fin/coma o hasta " en " / " a la(s) ".
+        m_con = re.search(r"\bcon\s+([^,.;]+)", text, flags=re.IGNORECASE)
+        if m_con:
+            cand = m_con.group(1).strip()
+            cand = re.split(r"\s+(?:en|a\s+la)\b", cand, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+            if cand:
+                participants.append(cand)
+        # "en <lugar>" hasta fin/coma o hasta " con " / " a la(s) ".
+        m_en = re.search(r"\ben\s+([^,.;]+)", text, flags=re.IGNORECASE)
+        if m_en:
+            cand = m_en.group(1).strip()
+            cand = re.split(r"\s+(?:con|a\s+la)\b", cand, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+            if cand:
+                loc = cand
+
+        # Fecha: día de la semana, "hoy", "mañana", "pasado mañana".
+        date_text: str | None = None
+        m_day = _DAY_HINTS_RE.search(text)
+        if m_day:
+            article = (m_day.group(1) or "").strip()
+            day = (m_day.group(2) or "").strip()
+            date_text = (f"{article} {day}".strip() if article else day) or None
+
+        # Hora: "a las 2", "a las 14:00", "a las 2:30".
+        time_text: str | None = None
+        m_time = _TIME_HINTS_RE.search(text)
+        if m_time:
+            h = int(m_time.group(1))
+            mins = m_time.group(2) or "00"
+            time_text = f"{h}:{mins}"
+
+        if not (loc or participants or date_text or time_text):
+            return None
+
+        return {
+            "intent": "complete_pending_event",
+            "updates": {
+                "title": None,
+                "date_text": date_text,
+                "time_text": time_text,
+                "location": loc,
+                "participants": participants,
+                "description": None,
+                "duration_minutes": None,
+            },
+            "confidence": 0.55,
+            "missing_fields": [],
+            "reason": "local regex fallback",
+        }
+
+    def _apply_completion_updates(
+        self, pending: dict, updates: dict[str, Any], raw: str
+    ) -> dict[str, Any]:
+        """Fusiona `updates` con `pending` sin perder datos previos."""
+        merged = dict(pending)
+
+        def _set_if_missing(key: str) -> None:
+            if updates.get(key) and not (merged.get(key) or "").strip():
+                merged[key] = updates[key]
+
+        # title: solo sustituir si el actual era genérico/vacío y el nuevo no lo es.
+        new_title = (updates.get("title") or "").strip()
+        cur_title = (merged.get("title") or "").strip()
+        if new_title and (
+            not cur_title or self._is_generic_calendar_title(cur_title)
+        ) and not self._is_generic_calendar_title(new_title):
+            merged["title"] = new_title
+
+        _set_if_missing("date_text")
+        _set_if_missing("time_text")
+
+        # location: si llega nueva, sustituir aunque hubiera una.
+        if updates.get("location"):
+            merged["location"] = updates["location"]
+
+        # participants: unión sin duplicados.
+        new_parts = updates.get("participants") or []
+        if new_parts:
+            merged["participants"] = self._merge_participants(
+                merged.get("participants") or [], new_parts
+            )
+
+        # description: si nueva, anexar a la existente o usar de cero.
+        new_desc = (updates.get("description") or "").strip()
+        if new_desc:
+            cur_desc = (merged.get("description") or "").strip()
+            merged["description"] = (cur_desc + ". " + new_desc).strip(". ") if cur_desc else new_desc
+
+        if updates.get("duration_minutes") is not None and not merged.get("duration_minutes"):
+            merged["duration_minutes"] = updates["duration_minutes"]
+
+        # Mejorar título genérico si ya hay participantes.
+        cur_title2 = (merged.get("title") or "").strip()
+        if self._is_generic_calendar_title(cur_title2):
+            polished = self._polish_title_with_participants(
+                cur_title2, merged.get("participants") or []
+            )
+            if polished and polished != cur_title2:
+                merged["title"] = polished
+
+        # Acumulamos historia textual.
+        prev_orig = str(merged.get("original_text") or "").strip()
+        merged["original_text"] = (prev_orig + " || " + raw).strip(" |") if prev_orig else raw
+        merged["clean_content"] = (merged.get("title") or merged.get("clean_content") or "").strip() or raw
+        # Mantener la marca de estructura.
+        merged["calendar_structured"] = True
+        return merged
+
+    def _calendar_ready_to_save(self, pending: dict) -> bool:
+        return not self._pending_calendar_missing_fields(pending)
+
+    def _try_complete_pending_calendar(
+        self, raw: str, pending: dict
+    ) -> tuple[str, str, str | dict | None, str | None] | None:
+        """
+        Intercepta el flujo cuando hay pending_action de calendario incompleta.
+
+        Devuelve la respuesta lista o None si decide derivar al flujo estándar
+        (`resolve_pending_reply`).
+        """
+        logger.info(
+            "pending_action calendario incompleta detectada (missing=%s)",
+            self._pending_calendar_missing_fields(pending),
+        )
+
+        result = try_complete_pending_calendar_event(raw, pending)
+        if result is None:
+            result = self._local_complete_pending_fallback(raw, pending)
+        if result is None:
+            logger.info(
+                "pending_action calendario: sin GPT y sin patrón local; flujo estándar."
+            )
+            return None
+
+        intent = result["intent"]
+        updates = result.get("updates") or {}
+        logger.info(
+            "complete_pending_calendar: intent=%s conf=%.2f updates_keys=%s",
+            intent,
+            float(result.get("confidence", 0)),
+            [k for k, v in updates.items() if v not in (None, "", [], {})],
+        )
+
+        if intent == "cancel":
+            self._pending.clear_pending_action()
+            logger.info("pending_action calendario cancelada por usuario.")
+            return ("De acuerdo, no lo guardo.", "consulta", None, None)
+
+        if intent == "other":
+            logger.info("pending_action calendario: respuesta no relacionada; flujo estándar.")
+            return None
+
+        if intent == "needs_clarification":
+            msg = self._calendar_pending_question_for_missing(pending)
+            return (msg, "ambiguo", None, None)
+
+        if intent == "confirm":
+            if self._calendar_ready_to_save(pending):
+                return self._save_pending_calendar_now(pending, raw)
+            logger.info(
+                "pending_action calendario: confirmación con datos insuficientes; "
+                "se vuelve a preguntar."
+            )
+            msg = self._calendar_pending_premature_confirm_msg(pending)
+            return (msg, "ambiguo", None, None)
+
+        # intent == "complete_pending_event": fusionar y decidir.
+        merged = self._apply_completion_updates(pending, updates, raw)
+        if self._calendar_ready_to_save(merged):
+            return self._save_pending_calendar_now(merged, raw)
+
+        # Persistimos la pending fusionada y seguimos preguntando.
+        self._pending.save_pending_action(merged)
+        logger.info(
+            "pending_action calendario actualizada; aún faltan %s.",
+            self._pending_calendar_missing_fields(merged),
+        )
+        msg = self._calendar_pending_question_for_missing(merged)
+        return (msg, "ambiguo", None, None)
+
+    def _save_pending_calendar_now(
+        self, pending: dict, raw: str
+    ) -> tuple[str, str, dict[str, Any], None]:
+        payload_dict = self._event_dict_from_pending(pending)
+        # Normalizamos location quitando artículos si conviene para el ack ("hospital"
+        # en lugar de "el hospital") sin romper el dato guardado.
+        self._pending.clear_pending_action()
+        original = str(pending.get("original_text") or raw)
+        logger.info(
+            "pending_action calendario completada y guardada: title=%s",
+            (payload_dict.get("title") or "")[:80],
+        )
+        ack = self._saved_calendar_ack(payload_dict, original)
+        return (ack, "calendario", payload_dict, None)
+
+    # ------------------------------------------------------------------
 
     def _pending_is_rich_calendar(self, pending: dict) -> bool:
         if pending.get("suggested_intent") != "calendario":

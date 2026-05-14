@@ -109,6 +109,79 @@ class EventsStore:
     def _focus_path(self) -> Path:
         return self._path.parent / "agenda_focus.json"
 
+    def _agenda_context_path(self) -> Path:
+        # v0.21.3 — última respuesta de agenda para follow-ups del usuario.
+        return self._path.parent / "agenda_context.json"
+
+    def get_last_agenda_context(
+        self, user_id: str = "local_default_user"
+    ) -> dict[str, Any] | None:
+        """
+        Devuelve el último `last_agenda_context` guardado para `user_id`.
+
+        Estructura mínima esperada:
+        {
+            "user_id": "...",
+            "last_operation": "query_calendar | update_calendar_event | ...",
+            "last_topic": "string corto",
+            "last_answer_summary": "string corto",
+            "candidate_event_ids": ["id1", "id2", ...],
+            "focused_event_id": "id | null",
+            "saved_at": "iso-utc",
+        }
+
+        Devuelve None si no hay nada o el contenido no es válido.
+        """
+        p = self._agenda_context_path()
+        if not p.is_file():
+            return None
+        try:
+            with open(p, encoding="utf-8") as fp:
+                data = json.load(fp)
+        except (json.JSONDecodeError, OSError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        uid_doc = str(data.get("user_id") or "").strip() or "local_default_user"
+        if user_id and uid_doc != user_id:
+            return None
+        return data
+
+    def set_last_agenda_context(
+        self,
+        *,
+        user_id: str = "local_default_user",
+        last_operation: str | None = None,
+        last_topic: str | None = None,
+        last_answer_summary: str | None = None,
+        candidate_event_ids: list[str] | None = None,
+        focused_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Guarda el último contexto de agenda (sobrescribe). Mínimo y sin efectos secundarios."""
+        self._ensure_parent()
+        payload: dict[str, Any] = {
+            "user_id": user_id or "local_default_user",
+            "last_operation": last_operation,
+            "last_topic": (last_topic or "").strip()[:160] or None,
+            "last_answer_summary": (last_answer_summary or "").strip()[:400] or None,
+            "candidate_event_ids": [
+                str(x).strip() for x in (candidate_event_ids or []) if str(x).strip()
+            ][:12],
+            "focused_event_id": str(focused_event_id).strip() if focused_event_id else None,
+            "saved_at": _utc_iso(),
+        }
+        with open(self._agenda_context_path(), "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False, indent=2)
+        return payload
+
+    def clear_last_agenda_context(self) -> None:
+        p = self._agenda_context_path()
+        if p.is_file():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
     @staticmethod
     def _normalize_search_text(value: str) -> str:
         """Texto en minúsculas, sin acentos ni signos; espacios colapsados."""

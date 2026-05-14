@@ -976,6 +976,221 @@ def try_agenda_context_reasoning(
         return None
 
 
+# ---------------------------------------------------------------------------
+# v0.21.4 — Completar pending_action de calendario sin perder datos.
+#
+# El usuario está respondiendo a una pregunta de ARIS sobre datos faltantes de un
+# evento pendiente. Esta función interpreta la respuesta SOLO como completado del
+# pending (no como nueva nota/tarea/evento).
+# ---------------------------------------------------------------------------
+
+_COMPLETE_PENDING_INTENTS = frozenset(
+    {"complete_pending_event", "confirm", "cancel", "needs_clarification", "other"}
+)
+
+_COMPLETE_PENDING_SYSTEM = """Eres el COMPLETADOR DE EVENTO PENDIENTE de ARIS (asistente personal local).
+
+Existe una pending_action de calendario a la que le faltan algunos datos.
+El usuario acaba de responder. NO interpretes su mensaje como nota, tarea ni
+evento nuevo independiente: SIEMPRE asumes que está respondiendo para COMPLETAR
+el evento pendiente.
+
+Tu salida es UN ÚNICO JSON válido (sin markdown ni texto fuera del JSON):
+
+{
+  "intent": "complete_pending_event" | "confirm" | "cancel" | "needs_clarification" | "other",
+  "updates": {
+    "title": null,
+    "date_text": null,
+    "time_text": null,
+    "location": null,
+    "participants": [],
+    "description": null,
+    "duration_minutes": null
+  },
+  "confidence": 0.0,
+  "missing_fields": [],
+  "reason": ""
+}
+
+Reglas:
+- Si el usuario dice "sí" / "vale" / "adelante" / "guárdalo": intent = "confirm" y updates vacío.
+- Si dice "no" / "cancela" / "olvídalo" / "déjalo": intent = "cancel".
+- Si aporta datos del evento (lugar, persona, hora, día, título mejor):
+  intent = "complete_pending_event" y rellena SOLO los campos que aporte el usuario.
+- Si responde algo no relacionado con el evento pendiente: intent = "other".
+- NO inventes ubicaciones, personas, fechas, horas ni participantes.
+- "en X" → location = "X" (sin las palabras "en " "a "). Conserva artículos naturales: "en el hospital" → location = "el hospital" o "hospital" (cualquiera coherente).
+- "con X" / "con el X" → participants += ["X"]. Si menciona varios separados por "y" o ",", añade todos.
+- "mañana", "el viernes", etc. → date_text como texto literal (sin convertir a ISO).
+- "a las 3", "a las 15:00" → time_text en forma natural ("15:00" o "3").
+- No mezcles location y participants: "en el hospital con el doctor carrera"
+  ⇒ location="hospital" (o "el hospital"), participants=["doctor carrera"] (o "el doctor carrera").
+- Devuelve "missing_fields" con los nombres de campo que aún no tienes ni en pending ni en updates,
+  entre: ["title", "date_text", "time_text", "location", "participants"].
+- "reason": una frase breve en español para depuración.
+
+Devuelve SOLO JSON válido."""
+
+
+def _normalize_complete_pending(data: dict[str, Any]) -> Optional[dict[str, Any]]:
+    if not isinstance(data, dict):
+        return None
+    intent_raw = str(data.get("intent", "")).strip().lower()
+    if intent_raw not in _COMPLETE_PENDING_INTENTS:
+        intent_raw = "needs_clarification"
+
+    try:
+        conf = float(data.get("confidence", 0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    if conf < 0:
+        conf = 0.0
+    if conf > 1:
+        conf = 1.0
+
+    upd_raw = data.get("updates")
+    upd = upd_raw if isinstance(upd_raw, dict) else {}
+
+    def _s(key: str) -> Optional[str]:
+        v = upd.get(key)
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s or None
+
+    raw_parts = upd.get("participants")
+    participants: list[str] = []
+    if isinstance(raw_parts, list):
+        for p in raw_parts:
+            if p is None:
+                continue
+            s = str(p).strip()
+            if s:
+                participants.append(s)
+
+    duration: Optional[int] = None
+    raw_dur = upd.get("duration_minutes")
+    if raw_dur is not None and raw_dur != "":
+        try:
+            duration = int(raw_dur)
+        except (TypeError, ValueError):
+            duration = None
+
+    missing = data.get("missing_fields")
+    missing_norm: list[str] = []
+    if isinstance(missing, list):
+        for m in missing:
+            s = str(m).strip()
+            if s:
+                missing_norm.append(s)
+
+    reason = str(data.get("reason") or "").strip()
+
+    return {
+        "intent": intent_raw,
+        "updates": {
+            "title": _s("title"),
+            "date_text": _s("date_text"),
+            "time_text": _s("time_text"),
+            "location": _s("location"),
+            "participants": participants,
+            "description": _s("description"),
+            "duration_minutes": duration,
+        },
+        "confidence": conf,
+        "missing_fields": missing_norm,
+        "reason": reason,
+    }
+
+
+def try_complete_pending_calendar_event(
+    user_text: str,
+    pending_action: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    """
+    Interpreta la respuesta del usuario como COMPLETADO de la pending_action de calendario.
+
+    Devuelve dict normalizado o None ante: sin API key, error de OpenAI, JSON inválido,
+    validación rechazada o entrada vacía.
+    """
+    text = (user_text or "").strip()
+    if not text:
+        return None
+    if not isinstance(pending_action, dict):
+        return None
+
+    key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not key:
+        logger.debug("complete_pending_calendar: sin OPENAI_API_KEY")
+        return None
+
+    model = (os.getenv("OPENAI_MODEL") or "gpt-5.5").strip() or "gpt-5.5"
+
+    pending_view = {
+        "title": pending_action.get("title"),
+        "date_text": pending_action.get("date_text"),
+        "time_text": pending_action.get("time_text"),
+        "location": pending_action.get("location"),
+        "participants": list(pending_action.get("participants") or []),
+        "description": pending_action.get("description"),
+        "duration_minutes": pending_action.get("duration_minutes"),
+        "missing_fields": list(pending_action.get("missing_fields") or []),
+        "original_text": pending_action.get("original_text"),
+    }
+    try:
+        pending_payload = json.dumps(pending_view, ensure_ascii=False)
+    except (TypeError, ValueError):
+        logger.exception("complete_pending_calendar: pending no serializable")
+        return None
+
+    user_block = (
+        "Pending_action de calendario (datos ya conocidos, en JSON):\n"
+        f"{pending_payload}\n\n"
+        "Respuesta actual del usuario (puede venir de voz transcrita):\n"
+        f"{text}"
+    )
+
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=key)
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _COMPLETE_PENDING_SYSTEM},
+                {"role": "user", "content": user_block},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=500,
+            temperature=0.15,
+        )
+        raw = completion.choices[0].message.content
+        if raw is None:
+            logger.warning("complete_pending_calendar: contenido vacío del modelo")
+            return None
+        try:
+            data = json.loads(str(raw).strip())
+        except json.JSONDecodeError as err:
+            logger.warning("complete_pending_calendar: JSON inválido: %s", err)
+            return None
+        out = _normalize_complete_pending(data)
+        if out is None:
+            logger.warning("complete_pending_calendar: normalización rechazada")
+            return None
+        logger.debug(
+            "complete_pending_calendar OK: intent=%s confidence=%.2f location=%s participants=%d",
+            out["intent"],
+            out["confidence"],
+            bool(out["updates"].get("location")),
+            len(out["updates"].get("participants") or []),
+        )
+        return out
+    except Exception:
+        logger.exception("complete_pending_calendar: fallo en OpenAI")
+        return None
+
+
 def _normalize_agenda_motor(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     ci = str(data.get("calendar_intent", "")).strip().lower()
     if ci not in _AGENDA_INTENTS:
