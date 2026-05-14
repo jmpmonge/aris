@@ -25,6 +25,7 @@ const historyOut = document.getElementById("history-out");
 const notesOut = document.getElementById("notes-out");
 const tasksOut = document.getElementById("tasks-out");
 const tasksFeedback = document.getElementById("tasks-feedback");
+const notesFeedback = document.getElementById("notes-feedback");
 const micBtn = document.getElementById("mic-btn");
 const ttsToggle = document.getElementById("tts-toggle");
 const ttsStopBtn = document.getElementById("tts-stop");
@@ -138,6 +139,20 @@ function renderNotes(items) {
 
     li.appendChild(contentEl);
     li.appendChild(timeEl);
+
+    const noteId = row.id != null ? String(row.id) : "";
+    if (noteId) {
+      const actions = document.createElement("div");
+      actions.className = "note-actions";
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "note-delete-btn";
+      delBtn.textContent = "Borrar";
+      delBtn.setAttribute("data-note-id", noteId);
+      actions.appendChild(delBtn);
+      li.appendChild(actions);
+    }
+
     ul.appendChild(li);
   }
   notesOut.appendChild(ul);
@@ -195,19 +210,25 @@ function renderTasks(items) {
     li.appendChild(titleEl);
     li.appendChild(meta);
 
-    if (!done) {
-      const taskId = row.id != null ? String(row.id) : "";
-      if (taskId) {
-        const actions = document.createElement("div");
-        actions.className = "task-actions";
+    const taskId = row.id != null ? String(row.id) : "";
+    if (taskId) {
+      const actions = document.createElement("div");
+      actions.className = "task-actions";
+      if (!done) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "task-complete-btn";
         btn.textContent = "Completar";
         btn.setAttribute("data-task-id", taskId);
         actions.appendChild(btn);
-        li.appendChild(actions);
       }
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "task-delete-btn";
+      delBtn.textContent = "Borrar";
+      delBtn.setAttribute("data-task-id", taskId);
+      actions.appendChild(delBtn);
+      li.appendChild(actions);
     }
 
     ul.appendChild(li);
@@ -454,7 +475,7 @@ historyBtn.addEventListener("click", async () => {
   }
 });
 
-notesBtn.addEventListener("click", async () => {
+async function loadNotesList() {
   notesOut.textContent = NOTES_LOADING_MSG;
 
   try {
@@ -467,6 +488,53 @@ notesBtn.addEventListener("click", async () => {
   } catch (e) {
     notesOut.textContent =
       "No se pudieron cargar las notas. ¿Está el backend en http://127.0.0.1:8000?";
+  }
+}
+
+function setNotesFeedback(text, clearAfterMs) {
+  if (!notesFeedback) {
+    return;
+  }
+  notesFeedback.textContent = text || "";
+  if (clearAfterMs && text) {
+    window.setTimeout(() => {
+      if (notesFeedback.textContent === text) {
+        notesFeedback.textContent = "";
+      }
+    }, clearAfterMs);
+  }
+}
+
+notesBtn.addEventListener("click", () => {
+  loadNotesList();
+});
+
+notesOut.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button.note-delete-btn");
+  if (!btn) {
+    return;
+  }
+  const noteId = btn.getAttribute("data-note-id");
+  if (!noteId) {
+    return;
+  }
+  btn.disabled = true;
+  const url = `${BASE}/notes/${encodeURIComponent(noteId)}`;
+  try {
+    const res = await fetch(url, { method: "DELETE" });
+    if (!res.ok) {
+      setNotesFeedback(
+        res.status === 404 ? "Nota no encontrada." : "No se pudo borrar la nota.",
+        4000
+      );
+      btn.disabled = false;
+      return;
+    }
+    setNotesFeedback("Nota borrada.", 3500);
+    await loadNotesList();
+  } catch (err) {
+    setNotesFeedback("Error de red al borrar.", 4000);
+    btn.disabled = false;
   }
 });
 
@@ -505,6 +573,35 @@ tasksBtn.addEventListener("click", () => {
 });
 
 tasksOut.addEventListener("click", async (e) => {
+  const deleteBtn = e.target.closest("button.task-delete-btn");
+  if (deleteBtn) {
+    const taskIdDel = deleteBtn.getAttribute("data-task-id");
+    if (!taskIdDel) {
+      return;
+    }
+    deleteBtn.disabled = true;
+    const delUrl = `${BASE}/tasks/${encodeURIComponent(taskIdDel)}`;
+    try {
+      const delRes = await fetch(delUrl, { method: "DELETE" });
+      if (!delRes.ok) {
+        setTasksFeedback(
+          delRes.status === 404
+            ? "Tarea no encontrada."
+            : "No se pudo borrar la tarea.",
+          4000
+        );
+        deleteBtn.disabled = false;
+        return;
+      }
+      setTasksFeedback("Tarea borrada.", 3500);
+      await loadTasksList();
+    } catch (err) {
+      setTasksFeedback("Error de red al borrar.", 4000);
+      deleteBtn.disabled = false;
+    }
+    return;
+  }
+
   const btn = e.target.closest("button.task-complete-btn");
   if (!btn) {
     return;

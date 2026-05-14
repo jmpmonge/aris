@@ -392,6 +392,53 @@ body {
   color: var(--text-muted);
 }
 
+.notes-feedback {
+  margin: 0 0 0.5rem;
+  min-height: 1.35rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: #166534;
+}
+
+.notes-feedback:empty {
+  min-height: 0;
+  margin: 0;
+}
+
+.note-actions {
+  margin-top: 0.55rem;
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
+.note-delete-btn {
+  padding: 0.35rem 0.65rem;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(185, 28, 28, 0.45);
+  background: rgba(185, 28, 28, 0.06);
+  color: #b91c1c;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.note-delete-btn:hover:not(:disabled) {
+  background: rgba(185, 28, 28, 0.12);
+}
+
+.note-delete-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.note-delete-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.35);
+}
+
 .task-title-line {
   margin: 0 0 0.5rem;
   font-size: 0.95rem;
@@ -461,7 +508,9 @@ body {
 .task-actions {
   margin-top: 0.55rem;
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
+  gap: 0.4rem;
 }
 
 .task-complete-btn {
@@ -489,6 +538,33 @@ body {
 .task-complete-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+}
+
+.task-delete-btn {
+  padding: 0.35rem 0.65rem;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(185, 28, 28, 0.45);
+  background: rgba(185, 28, 28, 0.06);
+  color: #b91c1c;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.task-delete-btn:hover:not(:disabled) {
+  background: rgba(185, 28, 28, 0.12);
+}
+
+.task-delete-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.task-delete-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.35);
 }
 
 .history-list {
