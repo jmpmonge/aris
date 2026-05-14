@@ -3,11 +3,13 @@ const API_MESSAGE = `${BASE}/message`;
 const API_HISTORY = `${BASE}/history`;
 const API_NOTES = `${BASE}/notes`;
 const API_TASKS = `${BASE}/tasks`;
+const API_EVENTS = `${BASE}/events`;
 
 const THINKING_MSG = "ARIS está pensando...";
 const HISTORY_LOADING_MSG = "Cargando historial…";
 const NOTES_LOADING_MSG = "Cargando notas…";
 const TASKS_LOADING_MSG = "Cargando tareas…";
+const EVENTS_LOADING_MSG = "Cargando eventos…";
 const LISTENING_MSG = "Escuchando...";
 const VOICE_UNSUPPORTED_MSG =
   "Tu navegador no permite entrada de voz en este momento.";
@@ -21,9 +23,11 @@ const clearBtn = document.getElementById("clear-btn");
 const historyBtn = document.getElementById("history-btn");
 const notesBtn = document.getElementById("notes-btn");
 const tasksBtn = document.getElementById("tasks-btn");
+const eventsBtn = document.getElementById("events-btn");
 const historyOut = document.getElementById("history-out");
 const notesOut = document.getElementById("notes-out");
 const tasksOut = document.getElementById("tasks-out");
+const eventsOut = document.getElementById("events-out");
 const tasksFeedback = document.getElementById("tasks-feedback");
 const notesFeedback = document.getElementById("notes-feedback");
 const micBtn = document.getElementById("mic-btn");
@@ -211,6 +215,43 @@ function renderNotes(items) {
 
 function taskStatusLabel(completed) {
   return completed ? "Completada" : "Pendiente";
+}
+
+function renderEvents(items) {
+  eventsOut.textContent = "";
+  if (!Array.isArray(items) || items.length === 0) {
+    const p = document.createElement("p");
+    p.className = "history-empty";
+    p.textContent = "Todavía no hay eventos.";
+    eventsOut.appendChild(p);
+    return;
+  }
+
+  const ul = document.createElement("ul");
+  ul.className = "data-list events-list";
+  const rows = items.slice().reverse();
+
+  for (const ev of rows) {
+    const li = document.createElement("li");
+    li.className = "data-list-item event-item";
+
+    const titleEl = document.createElement("p");
+    titleEl.className = "event-title-line";
+    titleEl.textContent = ev.title ?? "";
+
+    const timeEl = document.createElement("time");
+    timeEl.className = "event-meta-date";
+    const raw = ev.created_at ?? "";
+    if (raw) {
+      timeEl.setAttribute("datetime", raw);
+    }
+    timeEl.textContent = formatDate(raw);
+
+    li.appendChild(titleEl);
+    li.appendChild(timeEl);
+    ul.appendChild(li);
+  }
+  eventsOut.appendChild(ul);
 }
 
 function renderTasks(items) {
@@ -673,6 +714,26 @@ function setTasksFeedback(text, clearAfterMs) {
 
 tasksBtn.addEventListener("click", () => {
   loadTasksList();
+});
+
+async function loadEventsList() {
+  eventsOut.textContent = EVENTS_LOADING_MSG;
+
+  try {
+    const res = await fetch(API_EVENTS, { cache: "no-store" });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const items = await res.json();
+    renderEvents(items);
+  } catch (e) {
+    eventsOut.textContent =
+      "No se pudieron cargar los eventos. ¿Está el backend en http://127.0.0.1:8000?";
+  }
+}
+
+eventsBtn.addEventListener("click", () => {
+  loadEventsList();
 });
 
 tasksOut.addEventListener("click", async (e) => {
