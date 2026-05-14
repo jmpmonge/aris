@@ -601,6 +601,7 @@ class AssistantEngine:
 
     def _saved_calendar_ack(self, payload: dict[str, Any], raw: str) -> str:
         title = str(payload.get("title") or "Evento").strip()
+        title_norm = _strip_accents(title.lower())
         date_t = str(payload.get("date_text") or "").strip()
         tt_disp = self._display_time_text(payload.get("time_text"), raw)
         loc = payload.get("location")
@@ -612,8 +613,11 @@ class AssistantEngine:
             parts.append(f"a las {tt_disp}")
         elif payload.get("time_text"):
             parts.append(f"a las {payload.get('time_text')}")
+        # v0.21.7c — no duplicar lugar si ya está en el título.
         if loc_s:
-            parts.append(f"en {loc_s}")
+            comparator = self._strip_location_article(loc_s) or loc_s
+            if _strip_accents(comparator.lower()) not in title_norm:
+                parts.append(f"en {loc_s}")
         msg = " ".join(parts) + "."
         pp = payload.get("participants")
         has_p = isinstance(pp, list) and len(pp) > 0
@@ -628,8 +632,51 @@ class AssistantEngine:
         return msg
 
     def _updated_event_ack(self, event: dict[str, Any], raw: str) -> str:
-        s = EventsStore.format_event_summary(event)
+        # v0.21.7c — usamos un summary que no repite participantes ni lugar
+        # cuando ya aparecen en el título, evitando "cita con Luis ... con Luis".
+        s = self._format_event_summary_dedup(event)
         return f"He actualizado el evento: {s}."
+
+    def _format_event_summary_dedup(self, event: dict[str, Any]) -> str:
+        """Como `EventsStore.format_event_summary`, pero filtra participantes y
+        lugar que ya aparecen literalmente en el título. v0.21.7c."""
+        title = str(event.get("title") or "").strip() or "evento"
+        title_norm = _strip_accents(title.lower())
+        parts: list[str] = [title]
+        if event.get("date_text"):
+            parts.append(str(event.get("date_text")).strip())
+        tt = event.get("time_text")
+        if tt:
+            parts.append(f"a las {str(tt).strip()}")
+        loc = event.get("location")
+        if loc:
+            loc_s = str(loc).strip()
+            loc_clean = self._strip_location_article(loc_s)
+            comparator = loc_clean or loc_s
+            if comparator and _strip_accents(comparator.lower()) not in title_norm:
+                parts.append(f"en {loc_s}")
+        pp = event.get("participants")
+        if isinstance(pp, list) and pp:
+            names = [str(p).strip() for p in pp if p and str(p).strip()]
+            remaining = [
+                n for n in names if _strip_accents(n.lower()) not in title_norm
+            ]
+            if remaining:
+                parts.append(f"con {', '.join(remaining)}")
+        if len(parts) == 1:
+            return title
+        return f"{parts[0]} {' '.join(parts[1:])}".strip()
+
+    @staticmethod
+    def _title_contains_all_names(title: str, names: list[Any]) -> bool:
+        if not names:
+            return False
+        t = _strip_accents((title or "").lower())
+        return all(
+            _strip_accents(str(n).strip().lower()) in t
+            for n in names
+            if str(n).strip()
+        )
 
     def _references_last_event(self, raw: str) -> bool:
         t = _strip_accents((raw or "").lower())
@@ -1713,9 +1760,31 @@ class AssistantEngine:
         {"cita", "reunion", "reunión", "evento", "encuentro"}
     )
 
+    # v0.21.7c — Preposiciones/conectores que dejan el título "colgado" si son
+    # la última palabra: «cita con», «reunión en», «evento de», …
+    _FRAGMENTARY_TITLE_TAIL_RE = re.compile(
+        r"\b(con|sin|para|en|al|del|de|por|hasta|desde|entre|hacia|sobre|tras|"
+        r"durante|segun|según)\s*$",
+        flags=re.IGNORECASE,
+    )
+
     def _is_generic_calendar_title(self, title: str) -> bool:
         t = _strip_accents((title or "").strip().lower())
         return t.replace("ñ", "n") in {"cita", "reunion", "evento", "encuentro"}
+
+    def _is_fragmentary_calendar_title(self, title: str) -> bool:
+        """True si el título queda colgado en una preposición/conector,
+        p.ej. «cita con», «reunión en», «evento de». v0.21.7c."""
+        t = (title or "").strip()
+        if not t:
+            return False
+        return bool(self._FRAGMENTARY_TITLE_TAIL_RE.search(t))
+
+    def _fragmentary_title_tail(self, title: str) -> str | None:
+        """Devuelve la preposición/conector final del título fragmentario, o
+        None si no lo es."""
+        m = self._FRAGMENTARY_TITLE_TAIL_RE.search((title or "").strip())
+        return m.group(1).lower() if m else None
 
     def _ack_calendar_with_missing(
         self,
@@ -3166,8 +3235,18 @@ class AssistantEngine:
             missing.append("date_text")
         if not time_t:
             missing.append("time_text")
-        # Título genérico (cita/reunión/evento/encuentro) exige location o participantes.
-        if title and self._is_generic_calendar_title(title) and not loc and not has_parts:
+        # Título genérico (cita/reunión/evento/encuentro) o fragmentario
+        # («cita con», «reunión en», «evento de») exige location o participantes.
+        # v0.21.7c: añadida la condición de fragmentario.
+        if (
+            title
+            and (
+                self._is_generic_calendar_title(title)
+                or self._is_fragmentary_calendar_title(title)
+            )
+            and not loc
+            and not has_parts
+        ):
             missing.append("participants_or_location")
         return missing
 
@@ -3180,7 +3259,11 @@ class AssistantEngine:
         if not (pending.get("time_text") or "").strip():
             parts_phr.append("a qué hora")
         title = (pending.get("title") or "").strip()
-        if title and self._is_generic_calendar_title(title):
+        # v0.21.7c: incluir también títulos fragmentarios.
+        if title and (
+            self._is_generic_calendar_title(title)
+            or self._is_fragmentary_calendar_title(title)
+        ):
             participants = pending.get("participants") or []
             has_parts = isinstance(participants, list) and len(participants) > 0
             has_loc = bool((pending.get("location") or "").strip())
@@ -3215,9 +3298,25 @@ class AssistantEngine:
         if not summary:
             return "¿Algún dato más que añadir?"
         cap = summary[0].upper() + summary[1:]
-        if self._is_generic_calendar_title(title):
-            return f"¿{cap} es la {title}?"
+        # v0.21.7c: tratamos también los títulos fragmentarios como genéricos
+        # para que la pregunta suene natural ("¿Con quién o dónde es la cita con?"
+        # → "¿Con quién o dónde es la cita?").
+        if self._is_generic_calendar_title(title) or self._is_fragmentary_calendar_title(title):
+            display_title = self._title_without_trailing_connector(title)
+            return f"¿{cap} es la {display_title}?"
         return f"¿{cap} es «{title}»?"
+
+    @staticmethod
+    def _title_without_trailing_connector(title: str) -> str:
+        """Devuelve el título quitando una preposición colgante final,
+        usado solo para presentación. p.ej. 'cita con' -> 'cita'."""
+        return re.sub(
+            r"\b(?:con|sin|para|en|al|del|de|por|hasta|desde|entre|hacia|sobre|"
+            r"tras|durante|segun|según)\s*$",
+            "",
+            (title or "").strip(),
+            flags=re.IGNORECASE,
+        ).strip() or (title or "").strip()
 
     def _calendar_pending_premature_confirm_msg(self, pending: dict) -> str:
         """Mensaje cuando el usuario confirma sin completar lo mínimo."""
@@ -3438,12 +3537,33 @@ class AssistantEngine:
             if polished and polished != cur_title2:
                 merged["title"] = polished
 
+        # v0.21.7c — Si el título quedó "colgado" en una preposición ("cita con",
+        # "reunión en", "evento de"…) y ahora tenemos participants/location,
+        # fusionamos en el propio título sin duplicar.
+        cur_title3 = (merged.get("title") or "").strip()
+        tail = self._fragmentary_title_tail(cur_title3)
+        if tail:
+            if tail == "con" and merged.get("participants"):
+                names = self._format_participants(merged["participants"])
+                if names and not self._title_contains_all_names(
+                    cur_title3, merged["participants"]
+                ):
+                    merged["title"] = f"{cur_title3} {names}"
+            elif tail in {"en", "al", "hacia"} and (merged.get("location") or "").strip():
+                loc_clean = self._strip_location_article(str(merged["location"]))
+                if loc_clean and loc_clean.lower() not in cur_title3.lower():
+                    merged["title"] = f"{cur_title3} {loc_clean}"
+
         # Acumulamos historia textual.
         prev_orig = str(merged.get("original_text") or "").strip()
         merged["original_text"] = (prev_orig + " || " + raw).strip(" |") if prev_orig else raw
         merged["clean_content"] = (merged.get("title") or merged.get("clean_content") or "").strip() or raw
         # Mantener la marca de estructura.
         merged["calendar_structured"] = True
+        # v0.21.7c — Refrescamos `missing_fields` para reflejar el estado real
+        # tras la fusión (p.ej. al pasar de `title=null` a `title="cita con"`
+        # ahora falta `participants_or_location` en vez de `title`).
+        merged["missing_fields"] = self._pending_calendar_missing_fields(merged)
         return merged
 
     def _calendar_ready_to_save(self, pending: dict) -> bool:
