@@ -589,16 +589,25 @@ def _compact_event_for_agenda_prompt(ev: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# v0.21.1 — Ficha operativa de agenda (context packet).
+# v0.21.1 / v0.21.1b — Ficha operativa de agenda (context packet).
 #
 # Constructor SIN efectos secundarios para futuras llamadas estructuradas a GPT.
 # No se integra todavía en el flujo principal del motor: queda disponible para
 # que próximas subfases lo pasen como `messages[user]` en lugar del texto crudo.
+#
+# v0.21.1b: modulariza el contrato en constantes públicas y añade bloque `user`
+# (preparación multiusuario sin login ni base de datos).
 # ---------------------------------------------------------------------------
 
-_AGENDA_CONTEXT_RELEVANT_EVENTS_DEFAULT = 8
+# Identidad por defecto (mientras no exista login real)
+DEFAULT_USER_ID = "local_default_user"
+DEFAULT_LOCALE = "es-ES"
+DEFAULT_TIMEZONE = "Europe/Madrid"
 
-_AGENDA_CONTEXT_ALLOWED_OPERATIONS = (
+AGENDA_CONTEXT_DEFAULT_DOMAIN = "agenda"
+AGENDA_CONTEXT_RELEVANT_EVENTS_DEFAULT = 8
+
+AGENDA_CONTEXT_ALLOWED_OPERATIONS: tuple[str, ...] = (
     "create_event",
     "query_agenda",
     "update_event",
@@ -609,7 +618,7 @@ _AGENDA_CONTEXT_ALLOWED_OPERATIONS = (
     "not_calendar",
 )
 
-_AGENDA_CONTEXT_LIMITS = (
+AGENDA_CONTEXT_LIMITS: tuple[str, ...] = (
     "No inventar eventos.",
     "No inventar fecha, hora, lugar ni participantes.",
     "No borrar ni fusionar eventos sin confirmación.",
@@ -617,35 +626,118 @@ _AGENDA_CONTEXT_LIMITS = (
     "Usar solo los eventos proporcionados cuando se consulte la agenda.",
 )
 
+AGENDA_CONTEXT_INSTRUCTIONS: dict[str, Any] = {
+    "task": "interpret_agenda_message",
+    "infer": True,
+    "do_not_dump_raw_data": True,
+    "detect_duplicates": True,
+    "detect_conflicts": True,
+    "detect_suspicious_entries": True,
+    "ask_if_missing_required_data": True,
+}
+
+AGENDA_CONTEXT_OUTPUT_SCHEMA: dict[str, Any] = {
+    "operation": (
+        "create_event | query_agenda | update_event | restructure_agenda | "
+        "summarize_agenda | ask_clarification | request_more_data | not_calendar"
+    ),
+    "confidence": 0.0,
+    "answer": None,
+    "event_data": {},
+    "query": {},
+    "updates": {},
+    "detected_groups": [],
+    "conflicts": [],
+    "suspicious_entries": [],
+    "needs_more_data": False,
+    "data_request": None,
+    "missing_fields": [],
+    "reason": "",
+}
+
+# Aliases internos para no romper imports antiguos.
+_AGENDA_CONTEXT_RELEVANT_EVENTS_DEFAULT = AGENDA_CONTEXT_RELEVANT_EVENTS_DEFAULT
+_AGENDA_CONTEXT_ALLOWED_OPERATIONS = AGENDA_CONTEXT_ALLOWED_OPERATIONS
+_AGENDA_CONTEXT_LIMITS = AGENDA_CONTEXT_LIMITS
+
+
+def _deep_copy_constants() -> tuple[list[str], list[str], dict[str, Any], dict[str, Any]]:
+    """Copias defensivas de las constantes para que el llamador no pueda mutarlas."""
+    return (
+        list(AGENDA_CONTEXT_ALLOWED_OPERATIONS),
+        list(AGENDA_CONTEXT_LIMITS),
+        dict(AGENDA_CONTEXT_INSTRUCTIONS),
+        {
+            k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+            for k, v in AGENDA_CONTEXT_OUTPUT_SCHEMA.items()
+        },
+    )
+
+
+def _resolve_user_block(
+    user_id: Optional[str], user_profile: Optional[dict[str, Any]]
+) -> dict[str, Any]:
+    """Bloque `user` de la ficha. Provisional (sin login) hasta que exista identidad real."""
+    uid = (str(user_id).strip() if user_id else "") or DEFAULT_USER_ID
+    profile = user_profile if isinstance(user_profile, dict) else {}
+
+    def _str_or_default(key: str, default: Optional[str]) -> Optional[str]:
+        v = profile.get(key)
+        if v is None:
+            return default
+        s = str(v).strip()
+        return s or default
+
+    return {
+        "user_id": uid,
+        "display_name": _str_or_default("display_name", None),
+        "timezone": _str_or_default("timezone", DEFAULT_TIMEZONE),
+        "locale": _str_or_default("locale", DEFAULT_LOCALE),
+    }
+
 
 def build_agenda_context_packet(
     user_text: str,
     events: Optional[list[dict[str, Any]]] = None,
     focused_event: Optional[dict[str, Any]] = None,
     last_agenda_context: Optional[dict[str, Any]] = None,
-    max_relevant_events: int = _AGENDA_CONTEXT_RELEVANT_EVENTS_DEFAULT,
+    max_relevant_events: int = AGENDA_CONTEXT_RELEVANT_EVENTS_DEFAULT,
+    user_id: Optional[str] = None,
+    user_profile: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
     Construye la ficha operativa breve que se pasará a GPT en próximas subfases.
     No hace llamadas, no consulta disco. Solo arma el dict en memoria.
+
+    `user_id` y `user_profile` son opcionales: si faltan, se usa
+    `DEFAULT_USER_ID` y los valores por defecto de zona/locale.
     """
     msg = (user_text or "").strip()
 
     ev_list = events or []
+    cap = max_relevant_events if max_relevant_events and max_relevant_events > 0 else 0
     capped: list[dict[str, Any]] = []
-    for ev in ev_list[: max_relevant_events if max_relevant_events > 0 else 0]:
+    for ev in ev_list[:cap]:
         if isinstance(ev, dict):
-            capped.append(_compact_event_for_agenda_prompt(ev))
+            compact = _compact_event_for_agenda_prompt(ev)
+            # Preserva user_id del evento si ya lo trae (multiusuario futuro).
+            if ev.get("user_id") is not None:
+                compact["user_id"] = ev.get("user_id")
+            capped.append(compact)
 
     last_ctx = last_agenda_context if isinstance(last_agenda_context, dict) else {}
     focused = focused_event if isinstance(focused_event, dict) else None
     has_pending_action = bool(last_ctx.get("has_pending_action", False))
     focused_event_id = focused.get("id") if focused else None
 
+    user_block = _resolve_user_block(user_id, user_profile)
+    allowed_ops, limits, instruction, output_schema = _deep_copy_constants()
+
     packet: dict[str, Any] = {
         "user_message": msg,
+        "user": user_block,
         "context": {
-            "domain": "agenda",
+            "domain": AGENDA_CONTEXT_DEFAULT_DOMAIN,
             "last_operation": last_ctx.get("last_operation"),
             "last_topic": last_ctx.get("last_topic"),
             "last_answer_summary": last_ctx.get("last_answer_summary"),
@@ -658,39 +750,15 @@ def build_agenda_context_packet(
         "relevant_data": {
             "events": capped,
         },
-        "instruction": {
-            "task": "interpret_agenda_message",
-            "infer": True,
-            "do_not_dump_raw_data": True,
-            "detect_duplicates": True,
-            "detect_conflicts": True,
-            "detect_suspicious_entries": True,
-            "ask_if_missing_required_data": True,
-        },
-        "allowed_operations": list(_AGENDA_CONTEXT_ALLOWED_OPERATIONS),
-        "limits": list(_AGENDA_CONTEXT_LIMITS),
-        "output_schema": {
-            "operation": (
-                "create_event | query_agenda | update_event | restructure_agenda | "
-                "summarize_agenda | ask_clarification | request_more_data | not_calendar"
-            ),
-            "confidence": 0.0,
-            "answer": None,
-            "event_data": {},
-            "query": {},
-            "updates": {},
-            "detected_groups": [],
-            "conflicts": [],
-            "suspicious_entries": [],
-            "needs_more_data": False,
-            "data_request": None,
-            "missing_fields": [],
-            "reason": "",
-        },
+        "instruction": instruction,
+        "allowed_operations": allowed_ops,
+        "limits": limits,
+        "output_schema": output_schema,
     }
 
     logger.debug(
-        "context_packet construido: eventos=%d, hay_foco=%s, has_pending=%s",
+        "context_packet construido: user_id=%s, eventos=%d, hay_foco=%s, has_pending=%s",
+        user_block["user_id"],
         len(capped),
         focused is not None,
         has_pending_action,
