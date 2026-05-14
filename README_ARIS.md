@@ -16,6 +16,26 @@ Después se podrá crear una app móvil que use el mismo backend.
 
 Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intención `consulta` (v0.3 / Nivel 4 parcial)**: nota, tarea y calendario siguen con respuestas locales.
 
+## Análisis estructurado de intención (v0.16)
+
+- Tras el **clasificador por palabras clave** (sin cambios), si no hay coincidencia se puede llamar a **OpenAI** con un único JSON: `intent`, `clean_content`, `date_text`, `confidence`, `needs_confirmation`, `reason`.
+- Sin `OPENAI_API_KEY` o si el análisis falla, el comportamiento es el de antes: consulta vía `try_consult_response` o mensaje local.
+- **OpenAI no ejecuta guardado** de notas, tareas ni eventos en v0.16: solo las reglas locales (`apunta`, `recuérdame`, `evento`, etc.) disparan `POST /message` → almacenamiento.
+- Si OpenAI detecta **consulta**, se responde como consulta habitual (mismo flujo que antes para ese ramal).
+- Si OpenAI sugiere **nota, tarea, calendario o ambiguo** (cualquier `confidence`), la respuesta pide **confirmación** y el historial usa intent `ambiguo`; no aumentan `GET /notes`, `GET /tasks` ni `GET /events`.
+
+### Cómo probar lo ambiguo (OpenAI activo)
+
+1. Anota el número de elementos en **GET /notes**, **GET /tasks** y **GET /events** (o cuenta líneas en `data/*.json`).
+2. Envía por **POST /message** una frase sin palabras clave pero orientada a acción, p. ej. «mañana tengo que ir al dentista».
+3. Comprueba que **ninguna lista aumenta** y que la respuesta indica que hace falta **confirmación antes de guardar**.
+4. El historial debe registrar la interacción con intent **`ambiguo`** (o equivalente en tu vista de historial).
+
+### Comando claro (reglas)
+
+- Mensajes con **apunta / guarda / nota** → guardado como nota y respuesta provisional de nota.
+- **recuérdame / tarea / pendiente** → tarea; **cita / calendario / evento / reunión** → evento.
+
 ## OpenAI (opcional)
 
 - **`OPENAI_API_KEY`**: si falta o la llamada falla, las consultas usan la respuesta local de refuerzo.
