@@ -435,6 +435,62 @@ body {
   color: var(--text-muted);
 }
 
+.tasks-feedback {
+  margin: 0 0 0.5rem;
+  min-height: 1.35rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: #166534;
+}
+
+.tasks-feedback:empty {
+  min-height: 0;
+  margin: 0;
+}
+
+.task-item--done {
+  border-left-color: rgba(22, 163, 74, 0.55);
+  background: rgba(240, 253, 244, 0.45);
+}
+
+.task-item--done .task-title-line {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.task-actions {
+  margin-top: 0.55rem;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.task-complete-btn {
+  padding: 0.35rem 0.65rem;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--accent);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.task-complete-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.15);
+}
+
+.task-complete-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.task-complete-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+}
+
 .history-list {
   margin: 0;
   padding: 0;

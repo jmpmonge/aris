@@ -24,6 +24,7 @@ const tasksBtn = document.getElementById("tasks-btn");
 const historyOut = document.getElementById("history-out");
 const notesOut = document.getElementById("notes-out");
 const tasksOut = document.getElementById("tasks-out");
+const tasksFeedback = document.getElementById("tasks-feedback");
 const micBtn = document.getElementById("mic-btn");
 const ttsToggle = document.getElementById("tts-toggle");
 const ttsStopBtn = document.getElementById("tts-stop");
@@ -162,7 +163,10 @@ function renderTasks(items) {
 
   for (const row of rows) {
     const li = document.createElement("li");
-    li.className = "data-list-item task-item";
+    const done = !!row.completed;
+    li.className = done
+      ? "data-list-item task-item task-item--done"
+      : "data-list-item task-item";
 
     const titleEl = document.createElement("p");
     titleEl.className = "task-title-line";
@@ -171,7 +175,6 @@ function renderTasks(items) {
     const meta = document.createElement("div");
     meta.className = "task-meta";
 
-    const done = !!row.completed;
     const statusEl = document.createElement("span");
     statusEl.className = done
       ? "task-status task-status--done"
@@ -191,6 +194,22 @@ function renderTasks(items) {
 
     li.appendChild(titleEl);
     li.appendChild(meta);
+
+    if (!done) {
+      const taskId = row.id != null ? String(row.id) : "";
+      if (taskId) {
+        const actions = document.createElement("div");
+        actions.className = "task-actions";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "task-complete-btn";
+        btn.textContent = "Completar";
+        btn.setAttribute("data-task-id", taskId);
+        actions.appendChild(btn);
+        li.appendChild(actions);
+      }
+    }
+
     ul.appendChild(li);
   }
   tasksOut.appendChild(ul);
@@ -451,7 +470,7 @@ notesBtn.addEventListener("click", async () => {
   }
 });
 
-tasksBtn.addEventListener("click", async () => {
+async function loadTasksList() {
   tasksOut.textContent = TASKS_LOADING_MSG;
 
   try {
@@ -464,5 +483,54 @@ tasksBtn.addEventListener("click", async () => {
   } catch (e) {
     tasksOut.textContent =
       "No se pudieron cargar las tareas. ¿Está el backend en http://127.0.0.1:8000?";
+  }
+}
+
+function setTasksFeedback(text, clearAfterMs) {
+  if (!tasksFeedback) {
+    return;
+  }
+  tasksFeedback.textContent = text || "";
+  if (clearAfterMs && text) {
+    window.setTimeout(() => {
+      if (tasksFeedback.textContent === text) {
+        tasksFeedback.textContent = "";
+      }
+    }, clearAfterMs);
+  }
+}
+
+tasksBtn.addEventListener("click", () => {
+  loadTasksList();
+});
+
+tasksOut.addEventListener("click", async (e) => {
+  const btn = e.target.closest("button.task-complete-btn");
+  if (!btn) {
+    return;
+  }
+  const taskId = btn.getAttribute("data-task-id");
+  if (!taskId) {
+    return;
+  }
+  btn.disabled = true;
+  const url = `${BASE}/tasks/${encodeURIComponent(taskId)}/complete`;
+  try {
+    const res = await fetch(url, { method: "PATCH" });
+    if (!res.ok) {
+      setTasksFeedback(
+        res.status === 404
+          ? "Tarea no encontrada."
+          : "No se pudo completar la tarea.",
+        4000
+      );
+      btn.disabled = false;
+      return;
+    }
+    setTasksFeedback("Tarea completada.", 3500);
+    await loadTasksList();
+  } catch (err) {
+    setTasksFeedback("Error de red al completar.", 4000);
+    btn.disabled = false;
   }
 });
