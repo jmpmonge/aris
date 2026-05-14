@@ -41,10 +41,11 @@ Documentación por versiones del proyecto **ARIS**. El detalle de cada versión 
 | v0.18 | `v0.18` | *(mismo que `git rev-parse --short v0.18^{commit}`)* | Confirmación visual mínima con `ui_hint` (`confirm_rescue`) |
 | v0.19 | `v0.19` | *(al etiquetar)* | Estabilización: documentación y coherencia, sin features nuevas |
 | v0.20 | *(al etiquetar)* | *(pendiente)* | Interfaz asistente compacta (mic/enviar contextual, nav inferior, TTS solo si entrada por voz, **Reciente** con historial vía `GET /history`); ver [v0.20.md](versions/v0.20.md) |
-| v0.21 | *(al etiquetar)* | *(pendiente)* | Motor GPT estructurado unificado (`try_structured_user_intent`, `try_resolve_calendar_query`), notas/tareas/agenda con contrato JSON cerrado; incl. v0.21.1 ficha operativa (`build_agenda_context_packet`) y v0.21.1b modularización + bloque `user` con `user_id` provisional; ver [v0.21.md](versions/v0.21.md) |
+| v0.21 | *(al etiquetar)* | *(pendiente)* | Motor GPT estructurado unificado (`try_structured_user_intent`, `try_resolve_calendar_query`), notas/tareas/agenda con contrato JSON cerrado; incl. v0.21.1 ficha operativa (`build_agenda_context_packet`), v0.21.1b modularización + bloque `user` con `user_id` provisional, y v0.21.2 razonamiento estructurado sobre ficha (`try_agenda_context_reasoning`); ver [v0.21.md](versions/v0.21.md) |
 
 ### v0.21 — Motor GPT estructurado de agenda
 
+- **v0.21.2**: conecta la ficha operativa de agenda con GPT estructurado mediante `try_agenda_context_reasoning`, con validación básica de operación y salida JSON; aún no se integra en `POST /message`.
 - **v0.21.1b**: modulariza la **ficha operativa de agenda** y añade bloque `user` con `user_id` provisional (`local_default_user`) para preparar ARIS para múltiples usuarios sin login ni base de datos.
 - **v0.21.1**: introduce la **ficha operativa de agenda / context packet** (`build_agenda_context_packet`) para futuras llamadas GPT estructuradas; no cambia comportamiento todavía.
 - Centraliza la interpretación de notas, tareas y calendario en GPT estructurado.

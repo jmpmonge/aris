@@ -766,6 +766,216 @@ def build_agenda_context_packet(
     return packet
 
 
+# ---------------------------------------------------------------------------
+# v0.21.2 — Razonamiento estructurado sobre la ficha operativa.
+#
+# Envía el `context_packet` producido por build_agenda_context_packet(...) a GPT
+# y devuelve un dict Python que respeta el `output_schema`. Solo razonamiento:
+# no ejecuta acciones ni toca disco.
+# ---------------------------------------------------------------------------
+
+_AGENDA_CTX_REASONING_SYSTEM = """Eres el MOTOR ESTRUCTURADO DE AGENDA de ARIS (asistente personal local).
+No eres un chat general. Tu única entrada útil es la ficha operativa JSON que recibes en el mensaje del usuario.
+Tu única salida válida es UN ÚNICO objeto JSON (sin markdown, sin texto fuera del JSON).
+
+Debes basarte SOLO en:
+- ficha["user_message"]
+- ficha["context"]
+- ficha["conversation_state"]
+- ficha["relevant_data"] (incluye los eventos que se te pasan; no inventes otros)
+- ficha["allowed_operations"]
+- ficha["limits"]
+- ficha["output_schema"] (estructura exacta a devolver)
+
+Reglas:
+- NO uses conocimiento general ajeno a la ficha.
+- NO inventes eventos, fechas, horas, lugares ni participantes.
+- NO devuelvas texto crudo si el usuario pide una síntesis: agrupa en `detected_groups` y resume en `answer`.
+- Detecta duplicados probables (mismo título/fecha/hora con variantes de mayúsculas o formato) → `detected_groups`.
+- Detecta solapamientos (misma fecha y horas que chocan) → `conflicts`.
+- Detecta entradas sospechosas (texto tipo pregunta guardado como evento, sin fecha clara, basura) → `suspicious_entries`.
+- Si faltan datos para decidir con seguridad, usa `request_more_data` con `data_request` y `missing_fields`.
+- Si el mensaje es ambiguo, usa `ask_clarification` y propón en `answer` una pregunta breve.
+- Si el mensaje NO trata sobre agenda, usa `not_calendar`.
+
+`operation` debe ser EXACTAMENTE uno de:
+- create_event
+- query_agenda
+- update_event
+- restructure_agenda
+- summarize_agenda
+- ask_clarification
+- request_more_data
+- not_calendar
+
+Devuelve siempre TODAS las claves del `output_schema`, con `null` o listas/objetos vacíos cuando no apliquen.
+`confidence` ∈ [0, 1]. `reason` es una frase breve en español para depuración.
+"""
+
+
+def _coerce_float_in_range(value: Any, lo: float = 0.0, hi: float = 1.0, default: float = 0.0) -> float:
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return default
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+
+def _ensure_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _ensure_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def validate_agenda_reasoning_result(result: Any) -> Optional[dict[str, Any]]:
+    """
+    Validación mínima del JSON devuelto por GPT para la ficha operativa.
+    Asegura estructura básica para que el backend no rompa. Devuelve dict normalizado o None.
+    """
+    if not isinstance(result, dict):
+        logger.warning("agenda_reasoning: resultado no es dict (%s)", type(result).__name__)
+        return None
+
+    op_raw = str(result.get("operation", "")).strip()
+    if op_raw not in AGENDA_CONTEXT_ALLOWED_OPERATIONS:
+        logger.warning(
+            "agenda_reasoning: operación no permitida '%s' → fallback ask_clarification",
+            op_raw,
+        )
+        operation = "ask_clarification"
+    else:
+        operation = op_raw
+
+    confidence = _coerce_float_in_range(result.get("confidence"), 0.0, 1.0, 0.0)
+
+    answer_raw = result.get("answer")
+    if answer_raw is None:
+        answer: Optional[str] = None
+    else:
+        answer = str(answer_raw).strip() or None
+
+    reason_raw = result.get("reason")
+    reason = str(reason_raw).strip() if reason_raw is not None else ""
+
+    data_request_raw = result.get("data_request")
+    if data_request_raw is None:
+        data_request: Optional[str] = None
+    else:
+        data_request = str(data_request_raw).strip() or None
+
+    needs_more_data = bool(result.get("needs_more_data", False))
+
+    normalized: dict[str, Any] = {
+        "operation": operation,
+        "confidence": confidence,
+        "answer": answer,
+        "event_data": _ensure_dict(result.get("event_data")),
+        "query": _ensure_dict(result.get("query")),
+        "updates": _ensure_dict(result.get("updates")),
+        "detected_groups": _ensure_list(result.get("detected_groups")),
+        "conflicts": _ensure_list(result.get("conflicts")),
+        "suspicious_entries": _ensure_list(result.get("suspicious_entries")),
+        "needs_more_data": needs_more_data,
+        "data_request": data_request,
+        "missing_fields": [
+            str(x).strip() for x in _ensure_list(result.get("missing_fields")) if str(x).strip()
+        ],
+        "reason": reason,
+    }
+    return normalized
+
+
+def try_agenda_context_reasoning(
+    context_packet: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    """
+    Envía la ficha operativa a GPT y devuelve un dict Python normalizado.
+
+    Sin API key, error de OpenAI, JSON inválido o validación rechazada → None.
+    No ejecuta acciones: solo razonamiento.
+    """
+    if not isinstance(context_packet, dict):
+        logger.warning("agenda_reasoning: context_packet no es dict")
+        return None
+
+    key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not key:
+        logger.debug("agenda_reasoning: sin OPENAI_API_KEY; se omite la llamada")
+        return None
+
+    model = (os.getenv("OPENAI_MODEL") or "gpt-5.5").strip() or "gpt-5.5"
+
+    user_block_dbg = context_packet.get("user") if isinstance(context_packet.get("user"), dict) else {}
+    relevant = context_packet.get("relevant_data") or {}
+    events_dbg = relevant.get("events") if isinstance(relevant, dict) else []
+    n_events = len(events_dbg) if isinstance(events_dbg, list) else 0
+    user_id_dbg = user_block_dbg.get("user_id") if isinstance(user_block_dbg, dict) else None
+
+    logger.debug(
+        "agenda_reasoning: llamando a GPT (model=%s, user_id=%s, eventos=%d)",
+        model,
+        user_id_dbg,
+        n_events,
+    )
+
+    try:
+        payload = json.dumps(context_packet, ensure_ascii=False)
+    except (TypeError, ValueError):
+        logger.exception("agenda_reasoning: context_packet no serializable a JSON")
+        return None
+
+    user_block = (
+        "Ficha operativa de agenda (JSON). Razona y devuelve SOLO un JSON "
+        "que cumpla output_schema:\n"
+        f"{payload}"
+    )
+
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=key)
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _AGENDA_CTX_REASONING_SYSTEM},
+                {"role": "user", "content": user_block},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=900,
+            temperature=0.2,
+        )
+        raw = completion.choices[0].message.content
+        if raw is None:
+            logger.warning("agenda_reasoning: contenido vacío del modelo")
+            return None
+        try:
+            data = json.loads(str(raw).strip())
+        except json.JSONDecodeError as err:
+            logger.warning("agenda_reasoning: JSON inválido del modelo: %s", err)
+            return None
+        out = validate_agenda_reasoning_result(data)
+        if out is None:
+            logger.warning("agenda_reasoning: validación rechazada")
+            return None
+        logger.debug(
+            "agenda_reasoning OK: user_id=%s eventos=%d operation=%s confidence=%.2f",
+            user_id_dbg,
+            n_events,
+            out["operation"],
+            out["confidence"],
+        )
+        return out
+    except Exception:
+        logger.exception("agenda_reasoning: fallo al llamar a OpenAI")
+        return None
+
+
 def _normalize_agenda_motor(data: dict[str, Any]) -> Optional[dict[str, Any]]:
     ci = str(data.get("calendar_intent", "")).strip().lower()
     if ci not in _AGENDA_INTENTS:
