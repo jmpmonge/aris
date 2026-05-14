@@ -45,3 +45,12 @@ class TasksStore:
 
     def get_tasks(self) -> list:
         return self._load()
+
+    def complete_task(self, task_id: str) -> dict | None:
+        items = self._load()
+        for t in items:
+            if t.get("id") == task_id:
+                t["completed"] = True
+                self._save(items)
+                return t
+        return None

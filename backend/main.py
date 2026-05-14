@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.core.assistant_engine import AssistantEngine
@@ -49,3 +49,11 @@ def notes():
 @app.get("/tasks")
 def tasks():
     return tasks_store.get_tasks()
+
+
+@app.patch("/tasks/{task_id}/complete")
+def complete_task(task_id: str):
+    task = tasks_store.complete_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Tarea no encontrada")
+    return task
