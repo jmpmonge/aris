@@ -443,6 +443,24 @@ _BARE_INTENT_VERBS: tuple[str, ...] = (
     "programa",
     "programame",
     "programar",
+    "poner",
+    "pon",
+    "pongo",
+    "pongame",
+    "ponemela",
+    "ponemelo",
+    "fija",
+    "fijame",
+    "fijar",
+    "establece",
+    "establecer",
+    "establezca",
+    "coloca",
+    "colocame",
+    "colocar",
+    "mete",
+    "meter",
+    "meteme",
 )
 # Tokens "funcionales" tolerados (artículos, demostrativos, conectores).
 _BARE_INTENT_FILLER: frozenset[str] = frozenset({
@@ -1048,9 +1066,26 @@ class AssistantEngine:
             comparator = self._strip_location_article(loc_s) or loc_s
             if _strip_accents(comparator.lower()) not in title_norm:
                 parts.append(f"en {loc_s}")
-        msg = " ".join(parts) + "."
+        # v0.21.11 — participantes deduplicados (con la misma lógica de
+        # v0.21.7c): si todos aparecen ya en el título, no repetir.
         pp = payload.get("participants")
         has_p = isinstance(pp, list) and len(pp) > 0
+        remaining_names: list[str] = []
+        if has_p:
+            names = [str(p).strip() for p in pp if p and str(p).strip()]
+            remaining_names = [
+                n for n in names if _strip_accents(n.lower()) not in title_norm
+            ]
+            if remaining_names:
+                if len(remaining_names) == 1:
+                    parts.append(f"con {remaining_names[0]}")
+                else:
+                    parts.append(
+                        "con "
+                        + ", ".join(remaining_names[:-1])
+                        + f" y {remaining_names[-1]}"
+                    )
+        msg = " ".join(parts) + "."
         if date_t and (tt_disp or payload.get("time_text")):
             add: list[str] = []
             if not has_p:

@@ -15,6 +15,7 @@ Salida esperada (cuando todo pasa):
     [OK] v0.21.7c fragmentary title
     [OK] v0.21.9 multi-entity focus
     [OK] v0.21.10 bare intents
+    [OK] v0.21.11 bare poner and participant ack
 
 Si falla alguno, se muestra el nombre del script, código de salida y la salida
 completa, y `smoke_all.py` termina con código 1.
@@ -37,6 +38,7 @@ SUITES: list[tuple[str, str]] = [
     ("v0.21.7c fragmentary title", "smoke_v0217c.py"),
     ("v0.21.9 multi-entity focus", "smoke_v0219.py"),
     ("v0.21.10 bare intents", "smoke_v02110.py"),
+    ("v0.21.11 bare poner and participant ack", "smoke_v02111.py"),
 ]
 
 
