@@ -462,6 +462,56 @@ def _is_bare_note_intent(text: str) -> bool:
     return True
 
 
+# ---------------------------------------------------------------------------
+# v0.21.5b — Detección de "respuesta a revisión de duplicados".
+#
+# Cuando ARIS acaba de avisar de duplicados o solapamientos en la agenda y
+# preguntó si revisarlos, la siguiente respuesta del usuario suele ser una
+# DECISIÓN sobre qué mantener/borrar. No debe interpretarse como
+# update_calendar_event ni provocar modificaciones automáticas: por ahora
+# v0.21.5 no implementa borrado/fusión confirmado.
+# ---------------------------------------------------------------------------
+
+_DUP_REVIEW_REPLY_PATTERNS: tuple[str, ...] = (
+    r"\bmant[eé]n\b",
+    r"\bmantengamos\b",
+    r"\bd[eé]jate?\s+solo\b",
+    r"\bd[eé]jame\s+solo\b",
+    r"\bdeja\s+solo\b",
+    r"\bquita\s+(?:los?\s+)?duplicad",
+    r"\belimina\s+(?:los?\s+)?duplicad",
+    r"\bborra\s+(?:los?\s+)?duplicad",
+    r"\bquita\s+(?:los?\s+)?repetid",
+    r"\belimina\s+(?:los?\s+)?repetid",
+    r"\bborra\s+(?:los?\s+)?repetid",
+    r"\bfusiona\b",
+    r"\bunifica\b",
+    r"\breestructura\b",
+    r"\bordena\b",
+    r"\brevisemos\b",
+    r"\brev[ií]salo\b",
+    r"\blimpia\b",
+    r"\bquedate?\s+con\b",
+    r"\bqu[eé]date?\s+con\b",
+    r"\bhazlo\b",
+    r"\badelante\b",
+    r"\bs[ií]\s+(?:adelante|hazlo|hagamos|por\s+favor|por\s+supuesto)\b",
+)
+_DUP_REVIEW_REPLY_RE = re.compile(
+    "|".join(_DUP_REVIEW_REPLY_PATTERNS),
+    flags=re.IGNORECASE,
+)
+
+
+def _is_duplicate_review_reply(text: str) -> bool:
+    """True si el mensaje parece una decisión sobre duplicados/conflictos pendientes."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    norm = _strip_accents(raw.lower())
+    return bool(_DUP_REVIEW_REPLY_RE.search(norm))
+
+
 def _is_agenda_followup_message(text: str) -> bool:
     """True si el mensaje parece pedir reestructurar/resumir/aclarar la última respuesta de agenda."""
     raw = (text or "").strip()
@@ -1020,16 +1070,9 @@ class AssistantEngine:
         if self._is_day_scope_question(raw):
             hints = self._day_hints_in_message(raw)
             if hints:
-                matched = [
-                    e
-                    for e in all_ev
-                    if any(self._event_matches_day_hint(e, h) for h in hints)
-                ]
+                # v0.21.5 — síntesis inferencial también en el flujo de respaldo.
                 label = self._day_hint_display(hints[0])
-                reply = self._agenda_reply_day_list(raw, matched, label)
-                if matched and matched[-1].get("id"):
-                    self._events.set_focused_event_id(str(matched[-1]["id"]))
-                return (reply, "consulta", None, None)
+                return self._synthesize_day_agenda(raw, label, hints)
 
         if self._is_agenda_overview_question(raw):
             reply = self._agenda_reply_overview(all_ev, raw)
@@ -1907,6 +1950,330 @@ class AssistantEngine:
             return cand[0] if cand else None
         return None
 
+    # ------------------------------------------------------------------
+    # v0.21.5 — Síntesis inferencial de agenda.
+    # ------------------------------------------------------------------
+
+    def _synthesize_day_agenda(
+        self,
+        raw: str,
+        day_label: str,
+        day_hints: list[str],
+    ) -> tuple[str, str, None, None]:
+        """
+        Sintetiza la respuesta a "qué tengo {día}".
+
+        - Toma TODOS los eventos del día (incluidas las entradas «pregunta-like»
+          para que el motor pueda marcarlas como sospechosas).
+        - Si solo hay 0/1 evento real, responde con el formato simple anterior.
+        - Si hay varios, llama al motor de razonamiento estructurado
+          `try_agenda_context_reasoning`. Si éste pide `request_more_data`,
+          amplía la ventana de candidatos UNA vez (toda la agenda) y reintenta.
+        - Si GPT no responde o no es útil, usa el fallback local determinista
+          que agrupa duplicados, marca solapamientos y separa sospechosas.
+
+        Nunca borra ni fusiona eventos.
+        """
+        # 1) Candidatos del día (incluye question-like para reportarlas como sospechosas).
+        day_events: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for h in day_hints:
+            for ev in self._events.events_for_day_hint(h, include_question_like=True):
+                eid = str(ev.get("id") or "")
+                key = eid or f"{ev.get('title')}|{ev.get('time_text')}|{ev.get('date_text')}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                day_events.append(ev)
+
+        real_events = [e for e in day_events if not EventsStore.is_question_like(e)]
+        suspicious = [e for e in day_events if EventsStore.is_question_like(e)]
+
+        logger.info(
+            "v0.21.5 síntesis día=%s: candidatos=%d (reales=%d, sospechosos=%d)",
+            day_label,
+            len(day_events),
+            len(real_events),
+            len(suspicious),
+        )
+
+        # 2) Sin eventos: respuesta clara.
+        if not real_events and not suspicious:
+            ans = f"No tienes eventos guardados para {day_label}."
+            self._save_agenda_context(
+                last_operation="query_calendar",
+                last_topic=f"eventos de {day_label}",
+                last_answer_summary=ans,
+                candidate_events=[],
+            )
+            return (ans, "consulta", None, None)
+
+        # 3) 1 evento real → respuesta directa simple, sin lista cruda.
+        if len(real_events) == 1 and not suspicious:
+            only = real_events[0]
+            if only.get("id"):
+                self._events.set_focused_event_id(str(only["id"]))
+            ans = self._single_event_day_reply(only, day_label, raw)
+            self._save_agenda_context(
+                last_operation="query_calendar",
+                last_topic=f"eventos de {day_label}",
+                last_answer_summary=ans,
+                candidate_events=[only],
+            )
+            return (ans, "consulta", None, None)
+
+        # 4) Varios eventos o sospechosos → síntesis GPT estructurado o fallback local.
+        ans, has_dups, has_conflicts = self._synthesize_with_motor(
+            raw=raw,
+            day_label=day_label,
+            day_events=day_events,
+            real_events=real_events,
+            suspicious=suspicious,
+        )
+        # foco en el último evento real, por compatibilidad con flujos existentes.
+        if real_events and real_events[-1].get("id"):
+            self._events.set_focused_event_id(str(real_events[-1]["id"]))
+        self._save_agenda_context(
+            last_operation="query_calendar",
+            last_topic=f"eventos de {day_label}",
+            last_answer_summary=ans,
+            candidate_events=day_events,
+            duplicates_pending=has_dups,
+            conflicts_pending=has_conflicts,
+        )
+        return (ans, "consulta", None, None)
+
+    def _synthesize_with_motor(
+        self,
+        *,
+        raw: str,
+        day_label: str,
+        day_events: list[dict[str, Any]],
+        real_events: list[dict[str, Any]],
+        suspicious: list[dict[str, Any]],
+    ) -> tuple[str, bool, bool]:
+        """Devuelve (answer, duplicates_pending, conflicts_pending)."""
+        focused = self._events.get_focused_event()
+        last_ctx = {
+            "last_operation": "query_calendar",
+            "last_topic": f"eventos de {day_label}",
+            "last_answer_summary": None,
+            "has_pending_action": False,
+        }
+        packet = build_agenda_context_packet(
+            user_text=raw,
+            events=day_events,
+            focused_event=focused,
+            last_agenda_context=last_ctx,
+            max_relevant_events=max(8, len(day_events)),
+            user_id=DEFAULT_USER_ID,
+        )
+        result = try_agenda_context_reasoning(packet)
+
+        # 4.a) request_more_data → un único reintento con toda la agenda local.
+        if result is not None and result.get("operation") == "request_more_data":
+            logger.info(
+                "v0.21.5 síntesis: GPT pidió request_more_data; reintentando con toda la agenda."
+            )
+            all_events = self._events.get_events() or []
+            extended = list(day_events)
+            seen_ids = {str(e.get("id")) for e in extended if e.get("id")}
+            for ev in all_events:
+                if not isinstance(ev, dict):
+                    continue
+                eid = str(ev.get("id") or "")
+                if eid and eid in seen_ids:
+                    continue
+                extended.append(ev)
+                seen_ids.add(eid)
+            packet2 = build_agenda_context_packet(
+                user_text=raw,
+                events=extended,
+                focused_event=focused,
+                last_agenda_context=last_ctx,
+                max_relevant_events=max(16, len(extended)),
+                user_id=DEFAULT_USER_ID,
+            )
+            retry = try_agenda_context_reasoning(packet2)
+            if retry is not None:
+                result = retry
+
+        if result is not None:
+            op = result.get("operation")
+            answer = (result.get("answer") or "").strip()
+            groups = result.get("detected_groups") or []
+            conflicts = result.get("conflicts") or []
+            susp = result.get("suspicious_entries") or []
+            has_dups = bool(isinstance(groups, list) and len(groups) > 0)
+            has_conflicts = bool(isinstance(conflicts, list) and len(conflicts) > 0)
+            logger.info(
+                "v0.21.5 síntesis: operation=%s grupos=%d conflictos=%d sospechosos=%d",
+                op,
+                len(groups) if isinstance(groups, list) else 0,
+                len(conflicts) if isinstance(conflicts, list) else 0,
+                len(susp) if isinstance(susp, list) else 0,
+            )
+            if op in (
+                "query_agenda",
+                "summarize_agenda",
+                "restructure_agenda",
+                "ask_clarification",
+            ) and answer:
+                # Si hay duplicados/conflictos y la respuesta no pregunta,
+                # añadimos sugerencia de revisión.
+                if (has_dups or has_conflicts) and "?" not in answer:
+                    answer = (
+                        answer.rstrip(".")
+                        + ". ¿Quieres que revisemos cuál debe quedar?"
+                    )
+                return (answer, has_dups, has_conflicts)
+            if op == "request_more_data":
+                return (
+                    (
+                        f"Para {day_label} veo varias entradas y necesito un detalle "
+                        "más para resumirlas. ¿Quieres que mire un día concreto u "
+                        "otra cita en particular?"
+                    ),
+                    False,
+                    False,
+                )
+
+        # 4.b) Fallback local: agrupar duplicados, detectar solapamientos, separar sospechosos.
+        return self._local_day_synthesis(
+            day_label=day_label,
+            real_events=real_events,
+            suspicious=suspicious,
+        )
+
+    def _single_event_day_reply(
+        self, ev: dict[str, Any], day_label: str, raw: str
+    ) -> str:
+        title = str(ev.get("title") or "Evento").strip()
+        tt_raw = ev.get("time_text")
+        tt = self._display_time_text(tt_raw, raw) if tt_raw else None
+        if tt:
+            return f"Para {day_label} tienes {title.lower()} a las {tt}."
+        return f"Para {day_label} tienes {title.lower()}."
+
+    @staticmethod
+    def _short_title(ev: dict[str, Any]) -> str:
+        title = str(ev.get("title") or "Evento").strip()
+        # Limpia palabras de "ruido" del título para la síntesis: hora interna,
+        # "mañana" / "hoy" / día de la semana al final, y conectores sueltos.
+        cleaned = title
+        cleaned = re.sub(
+            r"\s*\ba\s+las?\s+\d{1,2}([:.]\d{2})?\b",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\b\d{1,2}[:.]\d{2}\b", "", cleaned)
+        cleaned = re.sub(
+            r"\b(hoy|ma[nñ]ana|pasado\s+ma[nñ]ana|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo)\b",
+            "",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" .,;:")
+        if not cleaned:
+            cleaned = title
+        return cleaned[:80]
+
+    def _local_day_synthesis(
+        self,
+        *,
+        day_label: str,
+        real_events: list[dict[str, Any]],
+        suspicious: list[dict[str, Any]],
+    ) -> tuple[str, bool, bool]:
+        """Síntesis determinista cuando no hay GPT.
+        Agrupa duplicados por (título normalizado, hora normalizada). Detecta
+        solapamientos por misma hora con títulos distintos. Marca sospechosos."""
+        # Agrupar duplicados.
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        # Mantenemos el orden de aparición para ofrecer una respuesta estable.
+        order: list[tuple[str, str]] = []
+        for ev in real_events:
+            tnorm = EventsStore.normalize_title_text(ev.get("title"))
+            hnorm = EventsStore.normalize_time_text(ev.get("time_text"))
+            key = (tnorm, hnorm)
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(ev)
+
+        if not order and suspicious:
+            return (
+                (
+                    f"Para {day_label} no veo eventos claros, solo "
+                    f"{len(suspicious)} entrada(s) que parecen preguntas "
+                    "guardadas por error. ¿Quieres que revisemos cuál debe quedar?"
+                ),
+                False,
+                False,
+            )
+
+        descriptions: list[str] = []
+        duplicate_warnings: list[str] = []
+        # Solapamientos por hora con títulos distintos.
+        by_time: dict[str, set[str]] = {}
+        for (tnorm, hnorm), items in groups.items():
+            display_title = self._short_title(items[0]).lower()
+            if hnorm:
+                # `hnorm` ya está en formato HH:MM compacto. Lo usamos como hora.
+                pretty_time = hnorm
+                desc = f"{display_title} a las {pretty_time}"
+                descriptions.append(desc)
+                if len(items) > 1:
+                    duplicate_warnings.append(
+                        f"{len(items)} entradas que parecen referirse a "
+                        f"{display_title} a las {pretty_time}"
+                    )
+                by_time.setdefault(hnorm, set()).add(display_title)
+            else:
+                descriptions.append(display_title)
+                if len(items) > 1:
+                    duplicate_warnings.append(
+                        f"{len(items)} entradas que parecen referirse a {display_title}"
+                    )
+
+        conflict_notes: list[str] = []
+        for hnorm, titles in by_time.items():
+            if len(titles) > 1:
+                conflict_notes.append(
+                    "posible solapamiento a las "
+                    + hnorm
+                    + ": "
+                    + " y ".join(sorted(titles))
+                )
+
+        # Construir respuesta.
+        parts: list[str] = []
+        if len(descriptions) == 1:
+            parts.append(f"Para {day_label} veo {descriptions[0]}")
+        else:
+            head = ", ".join(descriptions[:-1])
+            tail = descriptions[-1]
+            parts.append(f"Para {day_label} veo {head} y {tail}")
+
+        extras: list[str] = []
+        if duplicate_warnings:
+            extras.append("Hay " + "; y ".join(duplicate_warnings))
+        if conflict_notes:
+            extras.append("Detecto " + "; ".join(conflict_notes))
+        if suspicious:
+            extras.append(
+                f"Además hay {len(suspicious)} entrada(s) que parecen "
+                "preguntas guardadas por error"
+            )
+
+        msg = ". ".join([p.rstrip(".") for p in parts + extras if p]) + "."
+        has_dups = bool(duplicate_warnings)
+        has_conflicts = bool(conflict_notes)
+        if has_dups or has_conflicts:
+            msg += " ¿Quieres que revisemos cuál debe quedar?"
+        return (msg, has_dups, has_conflicts)
+
     def _unified_handle_calendar_query(
         self, raw: str, unified: dict[str, Any]
     ) -> tuple[str, str, None, None]:
@@ -1930,26 +2297,11 @@ class AssistantEngine:
         date_t = (cq.get("date_text") or "").strip() if cq.get("date_text") else ""
         terms_text = " ".join(terms + ([date_t] if date_t else []) + [raw]).strip()
 
-        # 1. Pregunta sobre día.
+        # 1. Pregunta sobre día → síntesis inferencial (v0.21.5).
         if date_t and self._day_hints_in_message(date_t):
             hints = self._day_hints_in_message(date_t)
-            matched = [
-                e
-                for e in all_ev
-                if any(self._event_matches_day_hint(e, h) for h in hints)
-                and not EventsStore.is_question_like(e)
-            ]
             label = self._day_hint_display(hints[0])
-            reply = self._agenda_reply_day_list(raw, matched, label)
-            if matched and matched[-1].get("id"):
-                self._events.set_focused_event_id(str(matched[-1]["id"]))
-            self._save_agenda_context(
-                last_operation="query_calendar",
-                last_topic=f"eventos de {label}",
-                last_answer_summary=reply,
-                candidate_events=matched,
-            )
-            return (reply, "consulta", None, None)
+            return self._synthesize_day_agenda(raw, label, hints)
 
         # 2. Construir candidatos: foco/último/búsqueda.
         candidates: list[dict[str, Any]] = []
@@ -2065,6 +2417,26 @@ class AssistantEngine:
     def _unified_handle_calendar_update(
         self, raw: str, unified: dict[str, Any]
     ) -> tuple[str, str, None, None]:
+        # v0.21.5b — Salvavidas: si la conversación viene de una respuesta de
+        # agenda con duplicados/conflictos pendientes, no aplicamos updates por
+        # mucho que el motor unificado lo proponga. Esto bloquea el caso real
+        # de "mantén solo la cita con el médico" → motor → update_calendar_event.
+        ctx = self._events.get_last_agenda_context(user_id=DEFAULT_USER_ID)
+        if ctx and (ctx.get("duplicates_pending") or ctx.get("conflicts_pending")):
+            logger.info(
+                "v0.21.5b: update_calendar_event bloqueado porque hay "
+                "duplicates_pending=%s / conflicts_pending=%s",
+                bool(ctx.get("duplicates_pending")),
+                bool(ctx.get("conflicts_pending")),
+            )
+            msg = (
+                "Antes de modificar nada, conviene resolver los duplicados o "
+                "solapamientos que vimos. No voy a editar eventos sin una "
+                "limpieza confirmada paso a paso. ¿Quieres que primero "
+                "revisemos cuál debe quedar?"
+            )
+            return (msg, "consulta", None, None)
+
         cup = unified.get("calendar_update") or {}
         target: dict[str, Any] | None = None
         tid = cup.get("target_event_id")
@@ -2209,6 +2581,8 @@ class AssistantEngine:
         last_answer_summary: str,
         candidate_events: list[dict[str, Any]] | None = None,
         focused_event_id: str | None = None,
+        duplicates_pending: bool = False,
+        conflicts_pending: bool = False,
     ) -> None:
         cand_ids = [
             str(e.get("id"))
@@ -2226,6 +2600,8 @@ class AssistantEngine:
                 last_answer_summary=last_answer_summary,
                 candidate_event_ids=cand_ids,
                 focused_event_id=fe_id,
+                duplicates_pending=duplicates_pending,
+                conflicts_pending=conflicts_pending,
             )
             logger.debug(
                 "agenda_context guardado: op=%s candidatos=%d focused=%s",
@@ -2370,7 +2746,72 @@ class AssistantEngine:
 
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # v0.21.5b — Guard contra modificaciones automáticas tras una respuesta
+    # de agenda que detectó duplicados o solapamientos.
+    # ------------------------------------------------------------------
+
+    def _duplicate_review_guard(
+        self, raw: str
+    ) -> tuple[str, str, str | dict | None, str | None] | None:
+        """
+        Si la última respuesta de agenda marcó duplicados/conflictos pendientes
+        y el mensaje actual parece una decisión sobre ellos, responde con un
+        mensaje prudente y NO toca datos. Devuelve None si no aplica.
+        """
+        if not _is_duplicate_review_reply(raw):
+            return None
+        ctx = self._events.get_last_agenda_context(user_id=DEFAULT_USER_ID)
+        if not ctx:
+            return None
+        if not (ctx.get("duplicates_pending") or ctx.get("conflicts_pending")):
+            return None
+
+        n_candidates = len(ctx.get("candidate_event_ids") or [])
+        logger.info(
+            "v0.21.5b dup_guard: duplicates_pending=%s conflicts_pending=%s "
+            "candidatos=%d raw=%r",
+            bool(ctx.get("duplicates_pending")),
+            bool(ctx.get("conflicts_pending")),
+            n_candidates,
+            raw[:80],
+        )
+
+        msg = (
+            "Por ahora no voy a tocar tu agenda local sin una limpieza "
+            "confirmada paso a paso. No borro, no fusiono ni edito eventos "
+            "para resolver duplicados o solapamientos. Si quieres, abrimos esa "
+            "limpieza confirmada como nueva versión (borrado «soft», "
+            "reversible). Mientras tanto, puedes editar o eliminar entradas "
+            "desde la sección de eventos."
+        )
+        # Mantenemos la marca de duplicates/conflicts y los ids previos del
+        # contexto para que siguientes intentos del usuario sigan cayendo aquí.
+        try:
+            self._events.set_last_agenda_context(
+                user_id=DEFAULT_USER_ID,
+                last_operation="query_calendar",
+                last_topic=ctx.get("last_topic"),
+                last_answer_summary=msg,
+                candidate_event_ids=list(ctx.get("candidate_event_ids") or []),
+                focused_event_id=ctx.get("focused_event_id"),
+                duplicates_pending=bool(ctx.get("duplicates_pending")),
+                conflicts_pending=bool(ctx.get("conflicts_pending")),
+            )
+        except Exception:
+            logger.exception("dup_guard: fallo al persistir last_agenda_context")
+        return (msg, "consulta", None, None)
+
     def _process_fresh(self, raw: str) -> tuple[str, str, str | dict | None, str | None]:
+        # v0.21.5b — Si la última respuesta de agenda detectó duplicados o
+        # solapamientos y propuso revisarlos, las respuestas del usuario tipo
+        # "mantén X / borra los duplicados / sí reestructura / hazlo" NO deben
+        # alcanzar el motor unificado: éste podría clasificarlas como
+        # update_calendar_event y modificar datos sin permiso explícito.
+        dup_guard = self._duplicate_review_guard(raw)
+        if dup_guard is not None:
+            return dup_guard
+
         # v0.21.3 — Antes del motor unificado, intercepta follow-ups de agenda
         # ("reestructúramelo", "ordénamelo", "resúmelo", "quita duplicados", etc.).
         if _is_agenda_followup_message(raw):
@@ -2391,6 +2832,19 @@ class AssistantEngine:
         # pedimos título o contenido. No pasamos por GPT para evitar que invente.
         if _is_bare_note_intent(raw):
             return self._open_note_pending(raw)
+
+        # v0.21.5 — Si el mensaje es claramente "qué tengo {día}" (consulta de
+        # agenda sobre un día concreto), llamamos directamente a la síntesis
+        # inferencial. Esto garantiza una respuesta agrupada y útil aunque GPT
+        # no esté disponible, y evita listas crudas del JSON.
+        if self._is_day_scope_question(raw):
+            hints = self._day_hints_in_message(raw)
+            if hints:
+                label = self._day_hint_display(hints[0])
+                logger.info(
+                    "v0.21.5: pregunta de día interceptada (%r → %s)", raw[:80], label
+                )
+                return self._synthesize_day_agenda(raw, label, hints)
 
         unified = try_structured_user_intent(
             raw,

@@ -156,8 +156,17 @@ class EventsStore:
         last_answer_summary: str | None = None,
         candidate_event_ids: list[str] | None = None,
         focused_event_id: str | None = None,
+        duplicates_pending: bool = False,
+        conflicts_pending: bool = False,
     ) -> dict[str, Any]:
-        """Guarda el último contexto de agenda (sobrescribe). Mínimo y sin efectos secundarios."""
+        """Guarda el último contexto de agenda (sobrescribe). Mínimo y sin efectos secundarios.
+
+        v0.21.5b — `duplicates_pending` y `conflicts_pending` marcan que la
+        última respuesta de agenda detectó duplicados o solapamientos y propuso
+        revisarlos. Sirve para que el motor unificado NO interprete la siguiente
+        respuesta del usuario (p. ej. "mantén la cita con el médico") como una
+        actualización de evento.
+        """
         self._ensure_parent()
         payload: dict[str, Any] = {
             "user_id": user_id or "local_default_user",
@@ -168,6 +177,8 @@ class EventsStore:
                 str(x).strip() for x in (candidate_event_ids or []) if str(x).strip()
             ][:12],
             "focused_event_id": str(focused_event_id).strip() if focused_event_id else None,
+            "duplicates_pending": bool(duplicates_pending),
+            "conflicts_pending": bool(conflicts_pending),
             "saved_at": _utc_iso(),
         }
         with open(self._agenda_context_path(), "w", encoding="utf-8") as fp:
@@ -366,6 +377,88 @@ class EventsStore:
         if not items:
             return None
         return items[-1]
+
+    def events_for_day_hint(
+        self,
+        hint: str,
+        include_question_like: bool = True,
+    ) -> list[dict[str, Any]]:
+        """
+        Devuelve los eventos cuyos campos textuales contienen la pista de día.
+
+        v0.21.5 — Pensado para la síntesis inferencial de agenda: por defecto
+        incluye entradas «pregunta-like» para que el motor pueda marcarlas como
+        sospechosas (`suspicious_entries`) en lugar de descartarlas en silencio.
+        """
+        h = (hint or "").strip()
+        if not h:
+            return []
+        hn = self._normalize_search_text(h.replace("ñ", "n"))
+        if not hn:
+            return []
+        items = self._load()
+        out: list[dict[str, Any]] = []
+        for ev in items:
+            if not isinstance(ev, dict):
+                continue
+            if not include_question_like and EventsStore.is_question_like(ev):
+                continue
+            for key in ("date_text", "source_text", "title", "time_text"):
+                val = ev.get(key)
+                if not isinstance(val, str):
+                    continue
+                blob = self._normalize_search_text(val.replace("ñ", "n"))
+                if hn in blob:
+                    out.append(ev)
+                    break
+        return out
+
+    @staticmethod
+    def normalize_time_text(value: Any) -> str:
+        """
+        Normaliza una hora textual a forma comparable (HH:MM en 24h aproximado).
+
+        v0.21.5 — usado para agrupar duplicados y detectar solapamientos sin
+        depender de un parser real de datetime.
+        """
+        if value is None:
+            return ""
+        s = str(value).strip().lower()
+        if not s:
+            return ""
+        s = _strip_accents(s)
+        s = s.replace(",", " ").replace(";", " ")
+        s = re.sub(r"\b(a\s+las?|las?|hora|horas|h)\b", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        m = re.search(r"(\d{1,2})[:.h](\d{2})", s)
+        if m:
+            hh = int(m.group(1))
+            mm = int(m.group(2))
+        else:
+            m = re.search(r"\b(\d{1,2})\b", s)
+            if not m:
+                return ""
+            hh = int(m.group(1))
+            mm = 0
+        if hh > 23:
+            return ""
+        if mm > 59:
+            return ""
+        # 1..7 sin "de la mañana/tarde" se deja tal cual; no asumimos 13-19.
+        return f"{hh:02d}:{mm:02d}"
+
+    @staticmethod
+    def normalize_title_text(value: Any) -> str:
+        """Título normalizado (sin acentos, sin signos, sin stopwords cortas) para detectar duplicados."""
+        if value is None:
+            return ""
+        s = _strip_accents(str(value).lower())
+        s = re.sub(r"[^\w\s]+", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        if not s:
+            return ""
+        tokens = [t for t in s.split() if len(t) >= 3 and t not in _AGENDA_SEARCH_STOPWORDS]
+        return " ".join(tokens) if tokens else s
 
     def search_events(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         """
