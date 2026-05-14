@@ -8,6 +8,7 @@ from backend.models.assistant_message import (
     TaskPatchBody,
     UserMessage,
 )
+from backend.storage.events_store import EventsStore
 from backend.storage.history_store import HistoryStore
 from backend.storage.notes_store import NotesStore
 from backend.storage.tasks_store import TasksStore
@@ -17,6 +18,7 @@ engine = AssistantEngine()
 history_store = HistoryStore()
 notes_store = NotesStore()
 tasks_store = TasksStore()
+events_store = EventsStore()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -37,6 +39,8 @@ def message(body: UserMessage):
         notes_store.add_note(body.text)
     elif intent_type == "tarea":
         tasks_store.add_task(body.text)
+    elif intent_type == "calendario":
+        events_store.add_event(body.text)
     history_store.save_interaction(body.text, reply_text, intent_type)
     return AssistantResponse(text=reply_text, type="assistant")
 
@@ -68,6 +72,11 @@ def patch_note(note_id: str, body: NotePatchBody):
 @app.get("/tasks")
 def tasks():
     return tasks_store.get_tasks()
+
+
+@app.get("/events")
+def events():
+    return events_store.get_events()
 
 
 @app.patch("/tasks/{task_id}")
