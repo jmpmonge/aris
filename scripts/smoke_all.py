@@ -1,18 +1,20 @@
 """
-Ejecuta todos los smoke tests del motor estructurado de v0.21 en orden.
+Ejecuta todos los smoke tests del motor estructurado de ARIS en orden.
 
 Uso:
     source .venv/bin/activate
     python scripts/smoke_all.py
 
 Salida esperada (cuando todo pasa):
-    ARIS v0.21 smoke tests
+    ARIS smoke tests
     [OK] v0.21.4c bare calendar
     [OK] v0.21.4d structured notes
     [OK] v0.21.5  agenda synthesis
     [OK] v0.21.5b agenda review guard
     [OK] v0.21.7b pending calendar missing title
     [OK] v0.21.7c fragmentary title
+    [OK] v0.21.9 multi-entity focus
+    [OK] v0.21.10 bare intents
 
 Si falla alguno, se muestra el nombre del script, código de salida y la salida
 completa, y `smoke_all.py` termina con código 1.
@@ -33,6 +35,8 @@ SUITES: list[tuple[str, str]] = [
     ("v0.21.5b agenda review guard", "smoke_v0215b.py"),
     ("v0.21.7b pending calendar missing title", "smoke_v0217b.py"),
     ("v0.21.7c fragmentary title", "smoke_v0217c.py"),
+    ("v0.21.9 multi-entity focus", "smoke_v0219.py"),
+    ("v0.21.10 bare intents", "smoke_v02110.py"),
 ]
 
 
@@ -51,7 +55,7 @@ def run_one(script: str) -> tuple[int, str]:
 
 
 def main() -> int:
-    print("ARIS v0.21 smoke tests")
+    print("ARIS smoke tests")
     failed: list[tuple[str, str, str]] = []
     for label, script in SUITES:
         code, output = run_one(script)

@@ -20,6 +20,7 @@ from backend.models.assistant_message import (
     UserMessage,
 )
 from backend.storage.events_store import EventsStore
+from backend.storage.focus_store import FocusStore
 from backend.storage.history_store import HistoryStore
 from backend.storage.notes_store import NotesStore
 from backend.storage.pending_action_store import PendingActionStore
@@ -27,11 +28,17 @@ from backend.storage.tasks_store import TasksStore
 
 app = FastAPI()
 pending_store = PendingActionStore()
-engine = AssistantEngine(pending_store)
 history_store = HistoryStore()
 notes_store = NotesStore()
 tasks_store = TasksStore()
 events_store = EventsStore()
+focus_store = FocusStore()
+engine = AssistantEngine(
+    pending_store,
+    focus_store=focus_store,
+    tasks_store=tasks_store,
+    notes_store=notes_store,
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -50,23 +57,39 @@ def message(body: UserMessage):
     reply_text, intent_type, stored_override, ui_hint = engine.process_message(body.text)
     payload = stored_override if stored_override is not None else body.text
     if intent_type == "nota":
+        saved_note: dict | None = None
         if isinstance(payload, dict):
             # v0.21.4d — Si trae title o content, lo guardamos estructurado.
             title = (payload.get("title") or "").strip() if payload.get("title") else ""
             content = (payload.get("content") or "").strip() if payload.get("content") else ""
             if title or content:
-                notes_store.add_note(
+                saved_note = notes_store.add_note(
                     {"title": title or None, "content": content or body.text}
                 )
             else:
-                notes_store.add_note(body.text)
+                saved_note = notes_store.add_note(body.text)
         else:
-            notes_store.add_note(str(payload))
+            saved_note = notes_store.add_note(str(payload))
+        # v0.21.9 — Foco multi-entidad.
+        if isinstance(saved_note, dict) and saved_note.get("id"):
+            engine.note_entity_persisted(
+                kind="note",
+                entity_id=str(saved_note["id"]),
+                label=(saved_note.get("title") or saved_note.get("content") or "")[:80],
+                operation="create_note",
+            )
     elif intent_type == "tarea":
         if isinstance(payload, dict):
-            tasks_store.add_task(payload)
+            saved_task = tasks_store.add_task(payload)
         else:
-            tasks_store.add_task(str(payload))
+            saved_task = tasks_store.add_task(str(payload))
+        if isinstance(saved_task, dict) and saved_task.get("id"):
+            engine.note_entity_persisted(
+                kind="task",
+                entity_id=str(saved_task["id"]),
+                label=saved_task.get("title"),
+                operation="create_task",
+            )
     elif intent_type == "calendario":
         if isinstance(payload, dict):
             saved = events_store.add_event(payload)
@@ -74,6 +97,13 @@ def message(body: UserMessage):
             saved = events_store.add_event(str(payload))
         if isinstance(saved, dict) and saved.get("id"):
             events_store.set_focused_event_id(str(saved["id"]))
+            # v0.21.9 — También actualizamos el foco multi-entidad.
+            engine.note_entity_persisted(
+                kind="event",
+                entity_id=str(saved["id"]),
+                label=saved.get("title"),
+                operation="create_event",
+            )
     history_store.save_interaction(body.text, reply_text, intent_type)
     return AssistantResponse(text=reply_text, type="assistant", ui_hint=ui_hint)
 

@@ -31,22 +31,38 @@ def fresh_engine(prefix: str = "aris_smoke_") -> tuple[Any, Path]:
     """Crea un AssistantEngine completamente aislado en un tempdir.
 
     Devuelve `(engine, tmpdir)`. El tmpdir contiene `events.json`,
-    `pending.json`, `notes.json`, etc., todos vacíos.
+    `pending.json`, `notes.json`, `tasks.json` y, desde v0.21.9,
+    `focus.json` cuando se establece, todos sobre el tempdir.
     """
     from backend.core.assistant_engine import AssistantEngine
     from backend.storage.events_store import EventsStore
+    from backend.storage.focus_store import FocusStore
     from backend.storage.notes_store import NotesStore
     from backend.storage.pending_action_store import PendingActionStore
+    from backend.storage.tasks_store import TasksStore
 
     tmp = Path(tempfile.mkdtemp(prefix=prefix))
     (tmp / "events.json").write_text("[]", encoding="utf-8")
     (tmp / "notes.json").write_text("[]", encoding="utf-8")
+    (tmp / "tasks.json").write_text("[]", encoding="utf-8")
 
-    engine = AssistantEngine(pending_store=PendingActionStore(file_path=tmp / "pending.json"))
+    pending_store = PendingActionStore(file_path=tmp / "pending.json")
+    focus_store = FocusStore(file_path=tmp / "focus.json")
+    tasks_store = TasksStore(file_path=tmp / "tasks.json")
+    notes_store = NotesStore(file_path=tmp / "notes.json")
+
+    engine = AssistantEngine(
+        pending_store=pending_store,
+        focus_store=focus_store,
+        tasks_store=tasks_store,
+        notes_store=notes_store,
+    )
+    # EventsStore se monta aparte para tener su propio path temporal aislado.
     engine._events = EventsStore(file_path=tmp / "events.json")
-    # NotesStore solo lo usa main.py al persistir; lo dejamos disponible por
-    # si algún test lo necesita explícitamente.
-    engine._notes_store_for_smoke = NotesStore(file_path=tmp / "notes.json")  # type: ignore[attr-defined]
+    # Exponemos referencias para que los tests puedan inspeccionarlas.
+    engine._notes_store_for_smoke = notes_store  # type: ignore[attr-defined]
+    engine._tasks_store_for_smoke = tasks_store  # type: ignore[attr-defined]
+    engine._focus_store_for_smoke = focus_store  # type: ignore[attr-defined]
     return engine, tmp
 
 

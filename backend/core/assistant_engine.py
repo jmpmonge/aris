@@ -27,7 +27,10 @@ from backend.core.openai_client import (
     try_structured_user_intent,
 )
 from backend.storage.events_store import EventsStore
+from backend.storage.focus_store import FocusStore
+from backend.storage.notes_store import NotesStore
 from backend.storage.pending_action_store import PendingActionStore
+from backend.storage.tasks_store import TasksStore
 
 logger = logging.getLogger(__name__)
 
@@ -339,19 +342,23 @@ def _looks_like_calendar_action(text: str) -> bool:
 
 
 def _is_bare_calendar_intent(text: str) -> bool:
-    """True si el mensaje es claramente «agéndame una cita» (sin fecha, hora, persona ni lugar)."""
-    if not _looks_like_calendar_action(text):
-        return False
+    """True si el mensaje es claramente «agéndame una cita» (sin fecha, hora, persona ni lugar).
+
+    v0.21.10 — También acepta sustantivos funcionales aislados ("cita",
+    "una cita", "evento", "reunión") sin verbo.
+    """
     raw = text or ""
-    if _DAY_HINTS_RE.search(raw):
-        return False
-    if _TIME_HINTS_RE.search(raw):
+    # Pista de fecha/hora/con/en → ya no es bare.
+    if _DAY_HINTS_RE.search(raw) or _TIME_HINTS_RE.search(raw):
         return False
     if re.search(r"\bcon\s+\S", raw, flags=re.IGNORECASE):
         return False
     if re.search(r"\ben\s+\S", raw, flags=re.IGNORECASE):
         return False
-    return True
+    if _looks_like_calendar_action(raw):
+        return True
+    # v0.21.10 — sustantivo desnudo "cita"/"evento"/"reunión"/"encuentro".
+    return _bare_intent_kind(raw) == "calendar"
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +391,136 @@ _NOTE_ACTION_VERBS: tuple[str, ...] = (
     "anade",
     "añade",
 )
-_NOTE_NOUNS: tuple[str, ...] = ("nota", "notita", "apunte")
+_NOTE_NOUNS: tuple[str, ...] = ("nota", "notita", "apunte", "anotacion")
+
+# v0.21.10 — Sustantivos funcionales aislados que disparan bare intent
+# aunque NO haya verbo ("nota" sola, "cita" sola, "tarea" sola). El
+# usuario expresa intención pero no aporta contenido.
+_BARE_NOTE_NOUNS_STRICT: tuple[str, ...] = (
+    "nota",
+    "notita",
+    "apunte",
+    "anotacion",
+)
+_BARE_CALENDAR_NOUNS_STRICT: tuple[str, ...] = (
+    "cita",
+    "reunion",
+    "evento",
+    "encuentro",
+)
+_BARE_TASK_NOUNS_STRICT: tuple[str, ...] = (
+    "tarea",
+    "tareita",
+    "pendiente",
+)
+# Verbos opcionales tolerados delante del sustantivo en una intención
+# "bare" (mensaje sin contenido). El usuario puede decir "quiero una
+# tarea" o "crear nota" o simplemente "nota": todo eso queda como bare.
+_BARE_INTENT_VERBS: tuple[str, ...] = (
+    "quiero",
+    "quisiera",
+    "necesito",
+    "crear",
+    "crea",
+    "creame",
+    "haz",
+    "hazme",
+    "hacer",
+    "anota",
+    "anotame",
+    "apunta",
+    "apuntame",
+    "guarda",
+    "guardame",
+    "registra",
+    "registrame",
+    "ponme",
+    "agenda",
+    "agendame",
+    "agendamela",
+    "agendamelo",
+    "agendar",
+    "programa",
+    "programame",
+    "programar",
+)
+# Tokens "funcionales" tolerados (artículos, demostrativos, conectores).
+_BARE_INTENT_FILLER: frozenset[str] = frozenset({
+    "una", "un", "la", "el", "las", "los",
+    "esa", "ese", "esta", "este", "esto",
+    "por", "favor", "porfavor", "porfa",
+    "me", "te", "nos", "os", "se",
+    "que",
+})
+
+
+def _normalize_for_bare(text: str) -> list[str]:
+    """Tokeniza el texto sin acentos, sin puntuación, en minúsculas."""
+    t = _strip_accents((text or "").lower())
+    t = re.sub(r"[^\w\s]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t.split() if t else []
+
+
+def _bare_intent_kind(text: str) -> str | None:
+    """v0.21.10 — Si el mensaje es una **intención bare** (sustantivo
+    funcional aislado, opcionalmente precedido por un verbo de creación y
+    rellenos como "una", "por favor"…), devuelve el `kind` detectado:
+
+    - ``"note"`` para nota/notita/apunte/anotacion
+    - ``"calendar"`` para cita/reunion/evento/encuentro
+    - ``"task"`` para tarea/pendiente
+
+    Devuelve ``None`` si no es bare o si hay contenido real más allá del
+    sustantivo (entonces lo gestiona el motor unificado).
+    """
+    tokens = _normalize_for_bare(text)
+    if not tokens or len(tokens) > 5:
+        return None
+
+    found_kind: str | None = None
+    found_idx: int | None = None
+    for i, tok in enumerate(tokens):
+        if tok in _BARE_NOTE_NOUNS_STRICT:
+            kind = "note"
+        elif tok in _BARE_CALENDAR_NOUNS_STRICT:
+            kind = "calendar"
+        elif tok in _BARE_TASK_NOUNS_STRICT:
+            kind = "task"
+        else:
+            continue
+        # Solo aceptamos UNA pista de sustantivo funcional. Si aparecen
+        # dos kinds distintos en el mismo mensaje no es bare.
+        if found_kind and kind != found_kind:
+            return None
+        found_kind = kind
+        found_idx = i
+
+    if found_kind is None or found_idx is None:
+        return None
+
+    # El resto de tokens debe ser ruido funcional (verbo de creación,
+    # artículos, rellenos). Si hay algo "de contenido" (un sustantivo
+    # ajeno o un tema), NO es bare.
+    for j, tok in enumerate(tokens):
+        if j == found_idx:
+            continue
+        if tok in _BARE_INTENT_FILLER:
+            continue
+        if tok in _BARE_INTENT_VERBS:
+            continue
+        if tok.startswith("anotam") or tok.startswith("apuntam"):
+            continue
+        if tok.startswith("guardam") or tok.startswith("registram"):
+            continue
+        if tok.startswith("agend"):
+            continue
+        if tok.startswith("program"):
+            continue
+        # Token "de contenido" → no es bare.
+        return None
+
+    return found_kind
 
 
 def _looks_like_note_action(text: str) -> bool:
@@ -442,24 +578,54 @@ _NOTE_EXPLICIT_CONTENT_RE = re.compile(
 
 
 def _is_bare_note_intent(text: str) -> bool:
-    """True si el mensaje es claramente "quiero una nota" sin contenido."""
-    if not _looks_like_note_action(text):
-        return False
+    """True si el mensaje es claramente "quiero una nota" sin contenido.
+
+    v0.21.10 — También acepta sustantivos funcionales aislados ("nota",
+    "una nota", "apunte", "anotación") sin verbo.
+    """
     raw = (text or "").strip()
     norm = _strip_accents(raw.lower())
     norm = re.sub(r"[^\w\s]+", " ", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
     if not norm:
         return False
-    tokens = norm.split()
-    # Mensajes "vacíos" como: "quiero una nota", "crea una nota", "apuntame una nota".
-    if len(tokens) <= 5:
+    if _looks_like_note_action(text):
+        tokens = norm.split()
+        # Mensajes "vacíos" como: "quiero una nota", "crea una nota",
+        # "apuntame una nota".
+        if len(tokens) <= 5:
+            return True
+        # Si el usuario añade "sobre" / "acerca de" / "que…", entonces ya
+        # aporta tema o contenido: lo maneja el motor estructurado.
+        if any(
+            k in norm for k in (" sobre ", " acerca ", " que ", " donde ", " cuando ")
+        ):
+            return False
         return True
-    # Si el usuario añade "sobre" / "acerca de" / "que…", entonces ya aporta tema
-    # o contenido: lo maneja el motor estructurado, no la intercepción.
-    if any(k in norm for k in (" sobre ", " acerca ", " que ", " donde ", " cuando ")):
+    # v0.21.10 — sustantivo desnudo "nota"/"apunte"/"anotacion" sin verbo.
+    return _bare_intent_kind(raw) == "note"
+
+
+def _is_bare_task_intent(text: str) -> bool:
+    """v0.21.10 — True si el mensaje es claramente intención mínima de tarea
+    ("tarea", "una tarea", "crear tarea", "quiero una tarea", "pendiente")
+    sin título.
+    """
+    raw = (text or "").strip()
+    if not raw:
         return False
-    return True
+    norm = _strip_accents(raw.lower())
+    norm = re.sub(r"[^\w\s]+", " ", norm)
+    norm = re.sub(r"\s+", " ", norm).strip()
+    if not norm:
+        return False
+    # Si el usuario aporta tema/título ("una tarea sobre X", "crear tarea X")
+    # NO es bare: lo maneja el motor estructurado.
+    if any(
+        k in norm for k in (" sobre ", " acerca ", " que ", " donde ", " cuando ")
+    ):
+        return False
+    return _bare_intent_kind(raw) == "task"
 
 
 # ---------------------------------------------------------------------------
@@ -562,9 +728,273 @@ class AssistantEngine:
         "domingo",
     )
 
-    def __init__(self, pending_store: PendingActionStore) -> None:
+    def __init__(
+        self,
+        pending_store: PendingActionStore,
+        focus_store: FocusStore | None = None,
+        tasks_store: TasksStore | None = None,
+        notes_store: NotesStore | None = None,
+    ) -> None:
+        # v0.21.9 — Foco operativo multi-entidad y referencias a stores de
+        # tareas/notas para que el motor pueda actualizar entidades existentes
+        # (p. ej. añadir `description` a una tarea recién creada).
         self._pending = pending_store
         self._events = EventsStore()
+        self._focus = focus_store if focus_store is not None else FocusStore()
+        self._tasks = tasks_store if tasks_store is not None else TasksStore()
+        self._notes = notes_store if notes_store is not None else NotesStore()
+
+    # ------------------------------------------------------------------
+    # v0.21.9 — Foco operativo multi-entidad.
+    # ------------------------------------------------------------------
+
+    def note_entity_persisted(
+        self,
+        kind: str,
+        entity_id: str,
+        label: str | None = None,
+        operation: str | None = None,
+    ) -> None:
+        """Hook público para que el dispatcher externo (main.py) registre la
+        última entidad persistida como foco operativo.
+
+        Se invoca después de `tasks_store.add_task`, `notes_store.add_note` o
+        `events_store.add_event` con el ID real. Si `kind` no es válido o
+        falta `entity_id`, no hace nada.
+        """
+        try:
+            self._focus.set_focus(
+                kind=kind,
+                entity_id=entity_id,
+                label=label,
+                operation=operation,
+                user_id=DEFAULT_USER_ID,
+            )
+            logger.info(
+                "v0.21.9 focus actualizado: kind=%s id=%s label=%r op=%s",
+                kind,
+                str(entity_id)[:8],
+                (label or "")[:40],
+                operation,
+            )
+        except Exception:
+            logger.exception("note_entity_persisted: fallo al actualizar focus")
+
+    def _current_focus(self) -> dict[str, Any]:
+        """Atajo: devuelve el foco operativo actual (dict, nunca None)."""
+        try:
+            return self._focus.get_focus(user_id=DEFAULT_USER_ID)
+        except Exception:
+            logger.exception("get_focus falló; devuelvo foco vacío")
+            return {
+                "user_id": DEFAULT_USER_ID,
+                "last_focused_kind": None,
+                "last_focused_id": None,
+                "last_focused_label": None,
+                "last_operation": None,
+                "last_focused_at": None,
+            }
+
+    # Heurísticas locales para enrutar mensajes pronominales/contextuales.
+
+    _TASK_NOTE_MENTION_RE = re.compile(
+        r"\b(tareas?|notas?)\b",
+        flags=re.IGNORECASE,
+    )
+
+    _CALENDAR_MENTION_RE = re.compile(
+        r"\b(evento|eventos|cita|citas|reuni[oó]n|reuniones|calendario|agenda)\b",
+        flags=re.IGNORECASE,
+    )
+
+    # «ponle contenido», «ponerle contenido», «añade descripción»,
+    # «agrégale información», «incluye texto», etc.
+    # Nota: los textos se normalizan con `_strip_accents` antes de aplicar
+    # estos regex, por eso aquí solo aparecen caracteres ASCII.
+    _CONTENT_REQUEST_RE = re.compile(
+        r"\b(?:pon|poner|pongal|anad|agreg|incluy|complet|describ)"
+        r"[a-z]*"  # cola flexible: -er, -le, -amos, …
+        r"\s+"
+        r"(?:el\s+|la\s+|un\s+|una\s+|mas\s+|con\s+|algun\s+|le\s+)?"
+        r"(?:contenido|descripcion|texto|detalles?|info(?:rmacion)?|notas?)\b",
+        flags=re.IGNORECASE,
+    )
+
+    _CONTENT_LACK_RE = re.compile(
+        r"\b(?:le\s+falta|necesita|no\s+tiene|falta(?:n|le)?)\s+"
+        r"(?:mas\s+|algun\s+|un\s+|el\s+|la\s+)?"
+        r"(?:contenido|descripcion|texto|detalles?|info(?:rmacion)?)\b",
+        flags=re.IGNORECASE,
+    )
+
+    # «no es a la cita, es a la tarea», «eso era para la tarea», «es a la nota».
+    # El grupo final captura el destino real ("tarea"/"nota") para que el
+    # enrutado funcione aunque la frase también mencione "cita/evento".
+    _REASSIGN_TO_TASK_NOTE_RE = re.compile(
+        r"\b(?:es|era|va|son|eran|van)\s+"
+        r"(?:para|a|al|del|de)\s+"
+        r"(?:la|el|las|los)?\s*"
+        r"(tareas?|notas?)\b",
+        flags=re.IGNORECASE,
+    )
+
+    def _mentions_calendar_word(self, raw: str) -> bool:
+        return bool(self._CALENDAR_MENTION_RE.search(raw or ""))
+
+    def _mentions_task_or_note_only(self, raw: str) -> bool:
+        """True si el mensaje menciona explícitamente "tarea"/"nota" pero NO
+        menciona "evento/cita/reunión/calendario/agenda"."""
+        text = raw or ""
+        if not self._TASK_NOTE_MENTION_RE.search(text):
+            return False
+        return not self._CALENDAR_MENTION_RE.search(text)
+
+    def _mentions_task_only(self, raw: str) -> bool:
+        if not re.search(r"\btareas?\b", raw or "", flags=re.IGNORECASE):
+            return False
+        return not self._CALENDAR_MENTION_RE.search(raw or "")
+
+    def _mentions_note_only(self, raw: str) -> bool:
+        if not re.search(r"\bnotas?\b", raw or "", flags=re.IGNORECASE):
+            return False
+        return not self._CALENDAR_MENTION_RE.search(raw or "")
+
+    def _is_pronominal_content_request(self, raw: str) -> bool:
+        """True si el usuario pide que se añada/complete contenido o
+        descripción a "lo último". Ej.: "ponle contenido", "añade descripción",
+        "le falta contenido", "tienes que ponerle contenido"."""
+        text = _strip_accents((raw or "").lower())
+        if self._CONTENT_REQUEST_RE.search(text):
+            return True
+        if self._CONTENT_LACK_RE.search(text):
+            return True
+        return False
+
+    def _is_reassign_to_task_or_note(self, raw: str) -> bool:
+        """True si el usuario aclara que el contexto era una tarea/nota
+        ("no es a la cita, es a la tarea")."""
+        return bool(self._REASSIGN_TO_TASK_NOTE_RE.search(raw or ""))
+
+    def _reassign_destination(self, raw: str) -> str | None:
+        """Devuelve "task"/"note" si la frase reasigna a tarea/nota; None si no.
+
+        Se queda con la ÚLTIMA aparición de la regla (la más cercana al final
+        del mensaje), para casos como "no es a la cita, es a la tarea" donde
+        el destino real es "tarea"."""
+        matches = list(self._REASSIGN_TO_TASK_NOTE_RE.finditer(raw or ""))
+        if not matches:
+            return None
+        last = matches[-1].group(1).lower()
+        if last.startswith("tarea"):
+            return "task"
+        if last.startswith("nota"):
+            return "note"
+        return None
+
+    def _maybe_route_by_focus(
+        self, raw: str
+    ) -> tuple[str, str, str | dict | None, str | None] | None:
+        """v0.21.9 — Enrutado por foco operativo multi-entidad.
+
+        Tres entradas que se manejan aquí (cuando NO hay pending_action y antes
+        del motor unificado):
+
+        a) "ponle contenido / añade descripción" + foco==task: abrimos pending
+           de descripción de tarea sobre la tarea focalizada.
+        b) "no es a la cita, es a la tarea / es a la nota": el usuario corrige
+           el destinatario explícitamente; redirigimos al foco de tarea/nota.
+        c) Mención explícita y exclusiva de "tarea/nota" (sin "evento/cita"):
+           si hay foco de ese kind, evitamos que el motor unificado lo
+           interprete como update_calendar_event.
+
+        Devuelve `None` si no aplica.
+        """
+        focus = self._current_focus()
+        kind = focus.get("last_focused_kind")
+        eid = focus.get("last_focused_id")
+        label = (focus.get("last_focused_label") or "").strip()
+
+        # Caso a) — Pronominal de contenido sobre la última entidad.
+        if self._is_pronominal_content_request(raw):
+            if kind == "task" and eid:
+                task = self._tasks.get_task_by_id(str(eid))
+                title = (task.get("title") if task else label) or label or "tarea"
+                logger.info(
+                    "v0.21.9 focus route: pronominal content sobre tarea %s",
+                    str(eid)[:8],
+                )
+                return self._open_task_description_pending(raw, str(eid), title)
+            if kind == "note" and eid:
+                # Notas ya tienen content; el flujo de "añade contenido a la
+                # nota" se documenta como pendiente (no se implementa aquí).
+                logger.info(
+                    "v0.21.9 focus route: pronominal content sobre nota %s "
+                    "(no implementado, derivo a aclaración)",
+                    str(eid)[:8],
+                )
+                return (
+                    f"La nota «{label or 'reciente'}» ya tiene contenido. "
+                    "¿Quieres que abra una nota nueva con ese texto?",
+                    "consulta",
+                    None,
+                    None,
+                )
+            # Si no hay foco de tarea/nota, dejamos que el flujo normal siga.
+
+        # Caso b) — Reasignación explícita "es a la tarea / es a la nota".
+        # Tomamos como destino la ÚLTIMA mención reasignada, para frases
+        # como "no es a la cita, es a la tarea" (destino real = "tarea").
+        dest = self._reassign_destination(raw)
+        if dest == "task":
+            if kind == "task" and eid:
+                task = self._tasks.get_task_by_id(str(eid))
+                title = (task.get("title") if task else label) or label or "tarea"
+                logger.info(
+                    "v0.21.9 focus route: reassign → tarea %s",
+                    str(eid)[:8],
+                )
+                return self._open_task_description_pending(raw, str(eid), title)
+            logger.info("v0.21.9 focus route: reassign → tarea pero sin foco")
+            return (
+                "No tengo una tarea reciente clara. ¿A qué tarea te refieres?",
+                "consulta",
+                None,
+                None,
+            )
+        if dest == "note":
+            if kind == "note" and eid:
+                logger.info(
+                    "v0.21.9 focus route: reassign → nota %s",
+                    str(eid)[:8],
+                )
+                return (
+                    f"De acuerdo, lo aplico a la nota «{label or 'reciente'}». "
+                    "¿Qué quieres añadir?",
+                    "consulta",
+                    None,
+                    None,
+                )
+            return (
+                "No tengo una nota reciente clara. ¿A qué nota te refieres?",
+                "consulta",
+                None,
+                None,
+            )
+
+        # Caso c) — Mención explícita de "tarea/nota" sin mención de calendario.
+        if self._mentions_task_or_note_only(raw):
+            if self._mentions_task_only(raw) and kind == "task" and eid:
+                task = self._tasks.get_task_by_id(str(eid))
+                title = (task.get("title") if task else label) or label or "tarea"
+                logger.info(
+                    "v0.21.9 focus route: mención exclusiva de tarea → foco tarea %s",
+                    str(eid)[:8],
+                )
+                return self._open_task_description_pending(raw, str(eid), title)
+            # Si no hay foco coincidente, NO bloqueamos aquí; lo gestiona
+            # _unified_handle_calendar_update con su propio guard.
+
+        return None
 
     def _display_time_text(self, time_text: Any, raw_user: str) -> str | None:
         """Hora para respuesta al usuario (evita 1:00→13:00 si hay «de la mañana»)."""
@@ -1224,6 +1654,20 @@ class AssistantEngine:
             if handled is not None:
                 return handled
 
+        # v0.21.9 — Pending de descripción de tarea: el siguiente mensaje es
+        # el contenido literal, no se interpreta como nuevo intent.
+        if self._pending_is_task_description_completion(pending):
+            handled = self._try_complete_pending_task_description(raw, pending)
+            if handled is not None:
+                return handled
+
+        # v0.21.10 — Pending de creación de tarea sin título: el siguiente
+        # mensaje aporta el título. "sí" no guarda basura.
+        if self._pending_is_task_completion(pending):
+            handled = self._try_complete_pending_task(raw, pending)
+            if handled is not None:
+                return handled
+
         resolved = resolve_pending_reply(raw, pending)
         category = resolved["decision"]
         logger.info(
@@ -1369,13 +1813,24 @@ class AssistantEngine:
 
     def _minimal_calendar_pending_payload(self, raw: str) -> dict[str, Any]:
         """Crea una pending_action mínima de calendario para mensajes vagos
-        del tipo "agéndame una cita para". v0.21.4b."""
+        del tipo "agéndame una cita para".
+
+        v0.21.10 — Detecta si el sustantivo desnudo era "evento", "reunión" o
+        "encuentro" para usarlo como título inicial en lugar de "cita".
+        """
+        tokens = _normalize_for_bare(raw)
+        title = "cita"
+        for tok in tokens:
+            if tok in _BARE_CALENDAR_NOUNS_STRICT:
+                # "reunion" → mostramos "reunión" al usuario.
+                title = "reunión" if tok == "reunion" else tok
+                break
         payload: dict[str, Any] = {
             "original_text": raw,
             "suggested_intent": "calendario",
             "pending_kind": "calendar_event_completion",
-            "clean_content": "cita",
-            "title": "cita",
+            "clean_content": title,
+            "title": title,
             "date_text": None,
             "time_text": None,
             "location": None,
@@ -1420,6 +1875,297 @@ class AssistantEngine:
         ):
             return True
         return False
+
+    # ------------------------------------------------------------------
+    # v0.21.10 — Tareas mínimas (pending_kind="task_completion") cuando el
+    # usuario dice solo "tarea" / "una tarea" sin título.
+    # ------------------------------------------------------------------
+
+    def _minimal_task_pending_payload(self, raw: str) -> dict[str, Any]:
+        """Pending mínima para 'tarea' / 'una tarea' / 'quiero una tarea'."""
+        return {
+            "original_text": raw,
+            "suggested_intent": "tarea",
+            "pending_kind": "task_completion",
+            "title": None,
+            "description": None,
+            "date_text": None,
+            "time_text": None,
+            "priority": None,
+            "clean_content": None,
+            "missing_fields": ["title"],
+            "confidence": None,
+            "created_at": _utc_iso(),
+            "task_structured": True,
+        }
+
+    def _pending_is_task_completion(self, pending: dict) -> bool:
+        if not isinstance(pending, dict):
+            return False
+        if (pending.get("pending_kind") or "") == "task_completion":
+            return True
+        if (
+            (pending.get("suggested_intent") or "") == "tarea"
+            and pending.get("task_structured") is True
+            and not (pending.get("title") or "").strip()
+        ):
+            return True
+        return False
+
+    def _open_task_pending(
+        self, raw: str
+    ) -> tuple[str, str, None, None]:
+        """Crea pending_action de tarea vacía y pregunta por el título."""
+        action = self._minimal_task_pending_payload(raw)
+        self._pending.save_pending_action(action)
+        logger.info(
+            "v0.21.10 pending tarea mínima creada (raw=%r, missing=%s)",
+            raw[:80],
+            action.get("missing_fields"),
+        )
+        return (
+            "¿Cuál es el título de la tarea que quieres crear?",
+            "ambiguo",
+            None,
+            None,
+        )
+
+    _AFFIRMATIVE_SHORT_RE = re.compile(
+        r"^(si|sip|sii|claro|vale|ok|okay|de acuerdo|por supuesto|"
+        r"perfecto|adelante|hazlo|venga)$",
+        flags=re.IGNORECASE,
+    )
+
+    _CANCEL_SHORT_RE = re.compile(
+        r"^(no|nope|cancel(?:a|ar|alo)?|anula(?:r|lo)?|"
+        r"dejal[oa]|olvida(?:lo)?|nada)$",
+        flags=re.IGNORECASE,
+    )
+
+    def _is_affirmative_short(self, raw: str) -> bool:
+        text = _strip_accents((raw or "").strip().lower())
+        return bool(self._AFFIRMATIVE_SHORT_RE.match(text))
+
+    def _is_cancel_short(self, raw: str) -> bool:
+        text = _strip_accents((raw or "").strip().lower())
+        return bool(self._CANCEL_SHORT_RE.match(text))
+
+    def _try_complete_pending_task(
+        self, raw: str, pending: dict[str, Any]
+    ) -> Optional[tuple[str, str, str | dict | None, str | None]]:
+        """Interpreta el siguiente mensaje como título de la tarea pendiente.
+
+        - "sí" / "vale" / "ok" sobre pending vacío NO guarda; pide título.
+        - "cancela" / "no" cierra la pending.
+        - Si el texto contiene "tarea sobre X" / "crear una tarea sobre X",
+          extrae X como título.
+        - En otro caso, usa el texto literal (capitalizado) como título.
+        """
+        text = (raw or "").strip()
+        if not text:
+            return (
+                "¿Cuál es el título de la tarea que quieres crear?",
+                "ambiguo",
+                None,
+                None,
+            )
+
+        if self._is_cancel_short(text):
+            self._pending.clear_pending_action()
+            return ("De acuerdo, no creo la tarea.", "consulta", None, None)
+
+        if self._is_affirmative_short(text):
+            return (
+                "Necesito que me digas el título de la tarea.",
+                "ambiguo",
+                None,
+                None,
+            )
+
+        # Si el usuario repite "tarea sobre X" / "crear una tarea sobre X",
+        # extraemos X como título.
+        norm = _strip_accents(text.lower())
+        norm = re.sub(r"[^\w\s]+", " ", norm)
+        norm = re.sub(r"\s+", " ", norm).strip()
+        title_candidate = text
+        m = re.search(
+            r"\btarea\s+(?:sobre|acerca\s+de|de|para)\s+(.+)$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            title_candidate = m.group(1).strip()
+        else:
+            # Quitar muletillas iniciales ("quiero crear una tarea X" → "X").
+            stripped = re.sub(
+                r"^(?:quiero|quisiera|necesito|crear|creame|crea|"
+                r"hazme|haz|haz una|haz la|por\s+favor)\s+",
+                "",
+                text,
+                flags=re.IGNORECASE,
+            ).strip()
+            stripped = re.sub(
+                r"^(?:una|un|la|el)\s+", "", stripped, flags=re.IGNORECASE
+            ).strip()
+            stripped = re.sub(
+                r"^tarea\s+(?:sobre|acerca\s+de|de|para)?\s*",
+                "",
+                stripped,
+                flags=re.IGNORECASE,
+            ).strip()
+            if stripped and stripped.lower() != "tarea":
+                title_candidate = stripped
+
+        title_candidate = title_candidate.strip().strip(".,;:!¿?").strip()
+        if not title_candidate or title_candidate.lower() == "tarea":
+            return (
+                "¿Cuál es el título de la tarea que quieres crear?",
+                "ambiguo",
+                None,
+                None,
+            )
+
+        # Capitalizar solo la primera letra si está toda en minúsculas.
+        # Sin punto final (es un título, no contenido).
+        title = title_candidate.strip().strip(".,;:!¿?\"'«»").strip()
+        if not title:
+            title = title_candidate
+        if title and title[:1].islower():
+            title = title[:1].upper() + title[1:]
+
+        self._pending.clear_pending_action()
+        logger.info(
+            "v0.21.10: pending task_completion → tarea creada title=%r",
+            title[:80],
+        )
+        return (
+            f"He creado la tarea «{title}».",
+            "tarea",
+            {"title": title},
+            None,
+        )
+
+    # ------------------------------------------------------------------
+    # v0.21.9 — Tareas estructuradas con descripción opcional.
+    # ------------------------------------------------------------------
+
+    def _task_description_pending_payload(
+        self,
+        task_id: str,
+        task_title: str,
+        original_text: str,
+    ) -> dict[str, Any]:
+        """Pending para "ponle contenido / añade descripción" sobre una
+        tarea recién creada o focalizada."""
+        return {
+            "original_text": original_text,
+            "suggested_intent": "tarea",
+            "pending_kind": "task_description_completion",
+            "task_id": str(task_id),
+            "task_title": str(task_title or "").strip() or "Tarea",
+            "missing_fields": ["description"],
+            "confidence": None,
+            "created_at": _utc_iso(),
+            "task_structured": True,
+        }
+
+    def _pending_is_task_description_completion(self, pending: dict) -> bool:
+        if not isinstance(pending, dict):
+            return False
+        return (pending.get("pending_kind") or "") == "task_description_completion"
+
+    def _try_complete_pending_task_description(
+        self, raw: str, pending: dict[str, Any]
+    ) -> Optional[tuple[str, str, str | dict | None, str | None]]:
+        """El siguiente mensaje del usuario es el contenido literal de la
+        descripción de la tarea (no se interpreta como nuevo intent)."""
+        text = (raw or "").strip()
+        task_id = str(pending.get("task_id") or "").strip()
+        task_title = str(pending.get("task_title") or "Tarea").strip()
+        if not task_id:
+            self._pending.clear_pending_action()
+            return (
+                "He perdido la referencia a la tarea. ¿Puedes decirme a qué tarea?",
+                "consulta",
+                None,
+                None,
+            )
+
+        # Heurísticas mínimas de cancelación.
+        low = _strip_accents(text.lower())
+        if low in {"cancelar", "anular", "deja", "deja", "no quiero",
+                   "no, dejalo", "no, déjalo"}:
+            self._pending.clear_pending_action()
+            return ("De acuerdo, no añado contenido.", "consulta", None, None)
+
+        # Si el usuario vuelve a corregir el destinatario ("no es a la
+        # tarea, es a la cita") mantenemos la pending por una vuelta y
+        # respondemos con prudencia.
+        if self._mentions_calendar_word(text) and not self._TASK_NOTE_MENTION_RE.search(
+            text
+        ):
+            return (
+                f"Tengo abierto contenido para la tarea «{task_title}». "
+                "Si prefieres aplicarlo a un evento, dímelo claramente.",
+                "ambiguo",
+                None,
+                None,
+            )
+
+        if not text:
+            return (
+                f"¿Qué contenido quieres añadir a la tarea «{task_title}»?",
+                "ambiguo",
+                None,
+                None,
+            )
+
+        polished = self._polish_user_content(text) if hasattr(self, "_polish_user_content") else text
+        updated = self._tasks.update_task(task_id, {"description": polished})
+        if not updated:
+            self._pending.clear_pending_action()
+            return (
+                f"No he encontrado la tarea «{task_title}». ¿Quieres crearla de nuevo?",
+                "consulta",
+                None,
+                None,
+            )
+        self._pending.clear_pending_action()
+        # Mantenemos el foco en la tarea recién actualizada.
+        try:
+            self._focus.set_focus(
+                kind="task",
+                entity_id=task_id,
+                label=updated.get("title") or task_title,
+                operation="update_task",
+                user_id=DEFAULT_USER_ID,
+            )
+        except Exception:
+            logger.exception("focus update tras descripción de tarea falló")
+        return (
+            f"He actualizado la tarea «{updated.get('title') or task_title}».",
+            "consulta",
+            None,
+            None,
+        )
+
+    def _open_task_description_pending(
+        self, raw: str, task_id: str, task_title: str
+    ) -> tuple[str, str, None, None]:
+        """Abre pending de descripción de tarea y pide contenido."""
+        action = self._task_description_pending_payload(task_id, task_title, raw)
+        self._pending.save_pending_action(action)
+        logger.info(
+            "v0.21.9: pending task_description abierta task_id=%s title=%r",
+            task_id[:8],
+            task_title[:40],
+        )
+        return (
+            f"¿Qué contenido quieres añadir a la tarea «{task_title}»?",
+            "ambiguo",
+            None,
+            None,
+        )
 
     def _open_note_pending(
         self, raw: str
@@ -1704,6 +2450,35 @@ class AssistantEngine:
     ) -> Optional[tuple[str, str, str | dict | None, str | None]]:
         """Interpreta el mensaje como completado de la pending de nota.
         Devuelve None solo si el mensaje no es procesable como tal."""
+        # v0.21.10 — "sí" / "vale" / "ok" sobre una pending de nota vacía NO
+        # debe guardar nada. Pedimos contenido.
+        if self._is_affirmative_short(raw):
+            has_title = bool((pending.get("title") or "").strip())
+            has_content = bool((pending.get("content") or "").strip())
+            if not has_title and not has_content:
+                return (
+                    "Necesito que me digas qué quieres guardar como nota.",
+                    "ambiguo",
+                    None,
+                    None,
+                )
+        if self._is_cancel_short(raw):
+            self._pending.clear_pending_action()
+            return ("De acuerdo, no creo la nota.", "consulta", None, None)
+        # v0.21.10 — Si el usuario repite el sustantivo basura ("nota",
+        # "una nota", "apunte"...) sobre una pending vacía, no creamos
+        # una nota con content="nota".
+        if (
+            _bare_intent_kind(raw) == "note"
+            and not (pending.get("title") or "").strip()
+            and not (pending.get("content") or "").strip()
+        ):
+            return (
+                "Necesito que me digas qué quieres guardar como nota.",
+                "ambiguo",
+                None,
+                None,
+            )
         result = try_note_structuring(raw, pending)
         if result is None:
             result = self._local_note_structuring_fallback(raw, pending)
@@ -1815,6 +2590,17 @@ class AssistantEngine:
         gpt_title = str(note.get("title") or "").strip() if note.get("title") else ""
         conf = float(unified.get("confidence", 0))
 
+        # v0.21.10 — Blindaje: si GPT devuelve un content que en realidad es
+        # un sustantivo funcional aislado ("nota", "una nota", "apunte",
+        # "anotación", "tarea"), NO confirmamos: abrimos pending estructurada
+        # de nota para que el usuario aporte título o contenido real.
+        if content and _bare_intent_kind(content) is not None:
+            logger.info(
+                "v0.21.10: create_note con content basura (%r) → pending estructurada",
+                content[:40],
+            )
+            return self._open_note_pending(raw)
+
         # v0.21.4d — Si GPT no devuelve contenido, abrimos pending estructurada
         # de nota en lugar de pedir como consulta libre.
         if not content:
@@ -1873,12 +2659,19 @@ class AssistantEngine:
     ) -> tuple[str, str, str | dict | None, None]:
         task = unified.get("task") or {}
         title = (task.get("title") or "").strip() if task.get("title") else ""
-        if not title:
-            msg = (
-                unified.get("clarification_question")
-                or "¿Qué tarea quieres que cree?"
+
+        # v0.21.10 — Blindaje: si GPT devuelve title basura ("tarea", "una
+        # tarea", "pendiente"), abrimos pending estructurada de tarea.
+        if title and _bare_intent_kind(title) == "task":
+            logger.info(
+                "v0.21.10: create_task con title basura (%r) → pending estructurada",
+                title[:40],
             )
-            return (msg, "consulta", None, None)
+            return self._open_task_pending(raw)
+
+        if not title:
+            # v0.21.10 — Sin título, abrimos pending estructurada (no pregunta suelta).
+            return self._open_task_pending(raw)
         conf = float(unified.get("confidence", 0))
         if conf < 0.70:
             msg = (
@@ -1932,6 +2725,23 @@ class AssistantEngine:
         location = (ev.get("location") or "").strip() if ev.get("location") else ""
         participants = list(ev.get("participants") or [])
         conf = float(unified.get("confidence", 0))
+
+        # v0.21.10 — Blindaje: si title es un sustantivo bare ("cita", "evento",
+        # "reunión") Y no hay datos reales (fecha/hora/lugar/personas),
+        # abrimos pending de calendario estructurada. No guardamos basura.
+        if (
+            title
+            and _bare_intent_kind(title) == "calendar"
+            and not date_text
+            and not time_text
+            and not location
+            and not participants
+        ):
+            logger.info(
+                "v0.21.10: create_calendar_event con title bare (%r) y sin datos → pending",
+                title[:40],
+            )
+            return self._open_calendar_pending(raw)
 
         if not title:
             # v0.21.7b — Si hay datos útiles (date/time/location/participants/description),
@@ -2510,6 +3320,41 @@ class AssistantEngine:
     def _unified_handle_calendar_update(
         self, raw: str, unified: dict[str, Any]
     ) -> tuple[str, str, None, None]:
+        # v0.21.9 — Bloqueo determinista: si el mensaje menciona explícitamente
+        # "tarea/nota" y NO menciona "evento/cita/reunión/calendario", no
+        # ejecutamos update_calendar_event aunque el motor unificado lo
+        # proponga. El motor puede engañarse cuando hay un focused_event_id
+        # antiguo y el usuario aclara que se refería a otra entidad.
+        if self._mentions_task_or_note_only(raw):
+            focus = self._current_focus()
+            kind = focus.get("last_focused_kind")
+            eid = focus.get("last_focused_id")
+            label = (focus.get("last_focused_label") or "").strip()
+            logger.info(
+                "v0.21.9: update_calendar_event bloqueado por mención exclusiva "
+                "de tarea/nota; foco kind=%s id=%s",
+                kind,
+                (str(eid)[:8] if eid else None),
+            )
+            if self._mentions_task_only(raw) and kind == "task" and eid:
+                task = self._tasks.get_task_by_id(str(eid))
+                title = (task.get("title") if task else label) or label or "tarea"
+                return self._open_task_description_pending(raw, str(eid), title)
+            if self._mentions_task_only(raw):
+                return (
+                    "No tengo una tarea reciente clara. ¿A qué tarea te refieres?",
+                    "consulta",
+                    None,
+                    None,
+                )
+            if self._mentions_note_only(raw):
+                return (
+                    "No tengo una nota reciente clara para aplicar ese cambio.",
+                    "consulta",
+                    None,
+                    None,
+                )
+
         # v0.21.5b — Salvavidas: si la conversación viene de una respuesta de
         # agenda con duplicados/conflictos pendientes, no aplicamos updates por
         # mucho que el motor unificado lo proponga. Esto bloquea el caso real
@@ -2589,6 +3434,9 @@ class AssistantEngine:
         # v0.21.4d — Salvavidas para notas: "quiero una nota" → pending nota.
         if _is_bare_note_intent(raw):
             return self._open_note_pending(raw)
+        # v0.21.10 — Salvavidas para tareas: "tarea" / "una tarea" → pending tarea.
+        if _is_bare_task_intent(raw):
+            return self._open_task_pending(raw)
         if _looks_like_calendar_intent(raw):
             action = self._minimal_calendar_pending_payload(raw)
             self._pending.save_pending_action(action)
@@ -2623,6 +3471,12 @@ class AssistantEngine:
                 "general_query con intención clara de nota: pending mínima creada."
             )
             return self._open_note_pending(raw)
+        # v0.21.10 — Salvavidas equivalente para tareas.
+        if _is_bare_task_intent(raw):
+            logger.info(
+                "general_query con intención clara de tarea: pending mínima creada."
+            )
+            return self._open_task_pending(raw)
         reply = try_consult_response(raw)
         if reply:
             return (reply, "consulta", None, None)
@@ -2905,6 +3759,18 @@ class AssistantEngine:
         if dup_guard is not None:
             return dup_guard
 
+        # v0.21.9 — Enrutado por foco operativo multi-entidad ANTES del motor
+        # unificado. Si el usuario:
+        #   a) pide "ponle contenido / añade descripción" sobre lo último, o
+        #   b) menciona explícitamente "tarea"/"nota" sin mencionar evento/
+        #      cita/reunión/calendario,
+        # y el foco actual es una tarea (o una nota), redirigimos sin pasar
+        # por el motor unificado. Esto evita que un `focused_event_id` viejo
+        # se interprete como `update_calendar_event`.
+        focus_route = self._maybe_route_by_focus(raw)
+        if focus_route is not None:
+            return focus_route
+
         # v0.21.3 — Antes del motor unificado, intercepta follow-ups de agenda
         # ("reestructúramelo", "ordénamelo", "resúmelo", "quita duplicados", etc.).
         if _is_agenda_followup_message(raw):
@@ -2925,6 +3791,11 @@ class AssistantEngine:
         # pedimos título o contenido. No pasamos por GPT para evitar que invente.
         if _is_bare_note_intent(raw):
             return self._open_note_pending(raw)
+
+        # v0.21.10 — Bare intent de tarea: "tarea" / "una tarea" / "quiero una
+        # tarea" / "pendiente". Abre pending de tarea con missing=["title"].
+        if _is_bare_task_intent(raw):
+            return self._open_task_pending(raw)
 
         # v0.21.5 — Si el mensaje es claramente "qué tengo {día}" (consulta de
         # agenda sobre un día concreto), llamamos directamente a la síntesis
@@ -3276,13 +4147,32 @@ class AssistantEngine:
         return ", ".join(parts_phr[:-1]) + " y " + parts_phr[-1]
 
     def _calendar_pending_question_for_missing(self, pending: dict) -> str:
+        # v0.21.10 — Pregunta inicial adaptada al sustantivo cuando se abre
+        # la pending desde un bare intent ("cita" / "evento" / "reunión")
+        # y todavía no hay fecha, hora, lugar ni participantes.
+        title_raw = (pending.get("title") or "").strip().lower()
+        title_norm = _strip_accents(title_raw)
+        date_t = (pending.get("date_text") or "").strip()
+        time_t = (pending.get("time_text") or "").strip()
+        loc = (pending.get("location") or "").strip() if pending.get("location") else ""
+        parts = pending.get("participants") or []
+        all_empty = not date_t and not time_t and not loc and not parts
+        if all_empty and title_norm in {"cita", "reunion", "evento", "encuentro"}:
+            if title_norm == "evento":
+                return (
+                    "¿Para qué día, a qué hora y qué detalles quieres guardar "
+                    "para el evento?"
+                )
+            if title_norm == "reunion":
+                return "¿Para qué día, a qué hora y con quién es la reunión?"
+            # cita / encuentro
+            return f"¿Para qué día, a qué hora y con quién o dónde es la {title_raw}?"
+
         # v0.21.7b — Si falta el título pero hay fecha y/u hora, preguntamos
         # directamente por el título con contexto natural. Antes caíamos en
         # "¿Algún dato más que añadir?", que no se entiende como petición de
         # título.
         missing = self._pending_calendar_missing_fields(pending)
-        date_t = (pending.get("date_text") or "").strip()
-        time_t = (pending.get("time_text") or "").strip()
         if "title" in missing:
             tt_disp = self._display_time_text(time_t, "") or time_t
             if date_t and tt_disp:
@@ -3582,6 +4472,22 @@ class AssistantEngine:
             "pending_action calendario incompleta detectada (missing=%s)",
             self._pending_calendar_missing_fields(pending),
         )
+
+        # v0.21.10 — "sí" / "vale" / "ok" sobre pending de calendario que
+        # solo tiene un sustantivo desnudo como título ("cita"/"evento"/
+        # "reunión") NO debe guardar nada: pedimos los datos que faltan.
+        if self._is_affirmative_short(raw):
+            title_norm = _strip_accents(
+                (pending.get("title") or "").strip().lower()
+            )
+            date_t = (pending.get("date_text") or "").strip()
+            time_t = (pending.get("time_text") or "").strip()
+            loc = (pending.get("location") or "").strip() if pending.get("location") else ""
+            parts = pending.get("participants") or []
+            all_empty = not date_t and not time_t and not loc and not parts
+            if all_empty and title_norm in {"cita", "reunion", "evento", "encuentro"}:
+                msg = self._calendar_pending_question_for_missing(pending)
+                return (msg, "ambiguo", None, None)
 
         result = try_complete_pending_calendar_event(raw, pending)
         if result is None:
