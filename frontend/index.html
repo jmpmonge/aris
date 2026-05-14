@@ -68,6 +68,35 @@
         <section class="response panel stack-section" aria-live="polite">
           <h2 class="panel-title">Respuesta</h2>
           <div id="out" class="response-body">—</div>
+          <div
+            id="pending-confirm"
+            class="pending-confirm"
+            hidden
+            aria-hidden="true"
+          >
+            <div class="pending-confirm-card">
+              <h3 class="pending-confirm-title">Necesito confirmación</h3>
+              <p class="pending-confirm-text">
+                Elige una opción para evitar errores.
+              </p>
+              <div class="pending-confirm-actions">
+                <button
+                  type="button"
+                  id="pending-save-btn"
+                  class="btn pending-confirm-btn pending-confirm-btn--primary"
+                >
+                  Guardar
+                </button>
+                <button
+                  type="button"
+                  id="pending-cancel-btn"
+                  class="btn pending-confirm-btn pending-confirm-btn--secondary"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          </div>
         </section>
 
         <section class="history-block panel stack-section" aria-live="polite">

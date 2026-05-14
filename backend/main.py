@@ -47,7 +47,7 @@ def health():
 
 @app.post("/message")
 def message(body: UserMessage):
-    reply_text, intent_type, stored_override = engine.process_message(body.text)
+    reply_text, intent_type, stored_override, ui_hint = engine.process_message(body.text)
     payload = stored_override if stored_override is not None else body.text
     if intent_type == "nota":
         notes_store.add_note(payload)
@@ -56,7 +56,7 @@ def message(body: UserMessage):
     elif intent_type == "calendario":
         events_store.add_event(payload)
     history_store.save_interaction(body.text, reply_text, intent_type)
-    return AssistantResponse(text=reply_text, type="assistant")
+    return AssistantResponse(text=reply_text, type="assistant", ui_hint=ui_hint)
 
 
 @app.get("/history")

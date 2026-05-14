@@ -16,6 +16,7 @@ class UserMessage(BaseModel):
 class AssistantResponse(BaseModel):
     text: str
     type: str = "assistant"
+    ui_hint: str | None = None
     created_at: datetime = Field(default_factory=_utc_now)
 
 

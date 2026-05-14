@@ -328,6 +328,92 @@ body {
   animation: pulse-soft 1.1s ease-in-out infinite;
 }
 
+.pending-confirm {
+  margin-top: 0.65rem;
+}
+
+.pending-confirm[hidden] {
+  display: none !important;
+}
+
+.pending-confirm-card {
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  background: linear-gradient(
+    180deg,
+    rgba(239, 246, 255, 0.92) 0%,
+    rgba(255, 255, 255, 0.96) 100%
+  );
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.06);
+}
+
+.pending-confirm-title {
+  margin: 0 0 0.35rem;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.pending-confirm-text {
+  margin: 0 0 0.6rem;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.pending-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.pending-confirm-btn {
+  flex: 1 1 auto;
+  min-width: 6.5rem;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.88rem;
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.pending-confirm-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pending-confirm-btn--primary {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+}
+
+.pending-confirm-btn--primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.pending-confirm-btn--secondary {
+  background: var(--bg-card);
+  color: var(--text-muted);
+  border-color: var(--border-soft);
+}
+
+.pending-confirm-btn--secondary:hover:not(:disabled) {
+  background: var(--bg-muted);
+  color: var(--text);
+}
+
+.pending-confirm-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.28);
+}
+
 @keyframes pulse-soft {
   0%,
   100% {

@@ -10,6 +10,7 @@ const HISTORY_LOADING_MSG = "Cargando historial…";
 const NOTES_LOADING_MSG = "Cargando notas…";
 const TASKS_LOADING_MSG = "Cargando tareas…";
 const EVENTS_LOADING_MSG = "Cargando eventos…";
+const UI_HINT_CONFIRM_RESCUE = "confirm_rescue";
 const LISTENING_MSG = "Escuchando...";
 const VOICE_UNSUPPORTED_MSG =
   "Tu navegador no permite entrada de voz en este momento.";
@@ -33,6 +34,9 @@ const notesFeedback = document.getElementById("notes-feedback");
 const micBtn = document.getElementById("mic-btn");
 const ttsToggle = document.getElementById("tts-toggle");
 const ttsStopBtn = document.getElementById("tts-stop");
+const pendingConfirm = document.getElementById("pending-confirm");
+const pendingSaveBtn = document.getElementById("pending-save-btn");
+const pendingCancelBtn = document.getElementById("pending-cancel-btn");
 
 let isSubmitting = false;
 let activeRecognition = null;
@@ -402,9 +406,32 @@ if (canUseSpeechSynthesis()) {
   window.speechSynthesis.addEventListener("voiceschanged", refreshTtsStopButton);
 }
 
-async function submitMessage() {
-  const text = (msg.value || "").trim();
-  if (!text) {
+function hidePendingConfirmCard() {
+  if (!pendingConfirm) {
+    return;
+  }
+  pendingConfirm.hidden = true;
+  pendingConfirm.setAttribute("aria-hidden", "true");
+}
+
+function syncConfirmRescueFromPayload(payload) {
+  if (!pendingConfirm) {
+    return;
+  }
+  const hint =
+    payload && typeof payload.ui_hint === "string" ? payload.ui_hint : null;
+  if (hint === UI_HINT_CONFIRM_RESCUE) {
+    pendingConfirm.hidden = false;
+    pendingConfirm.setAttribute("aria-hidden", "false");
+  } else {
+    pendingConfirm.hidden = true;
+    pendingConfirm.setAttribute("aria-hidden", "true");
+  }
+}
+
+async function submitMessageWithText(text) {
+  const trimmed = (text || "").trim();
+  if (!trimmed) {
     out.textContent = "Escribe un mensaje antes de enviar.";
     return;
   }
@@ -413,12 +440,18 @@ async function submitMessage() {
   out.textContent = THINKING_MSG;
   out.classList.add("is-loading");
   send.disabled = true;
+  if (pendingSaveBtn) {
+    pendingSaveBtn.disabled = true;
+  }
+  if (pendingCancelBtn) {
+    pendingCancelBtn.disabled = true;
+  }
 
   try {
     const res = await fetch(API_MESSAGE, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text: trimmed }),
     });
 
     if (!res.ok) {
@@ -430,14 +463,26 @@ async function submitMessage() {
       data.text != null ? String(data.text) : JSON.stringify(data);
     out.textContent = reply;
     speakArisReply(reply);
+    syncConfirmRescueFromPayload(data);
   } catch (e) {
     out.textContent =
       "No se pudo contactar con el servidor. ¿Está el backend en http://127.0.0.1:8000?";
+    hidePendingConfirmCard();
   } finally {
     out.classList.remove("is-loading");
     send.disabled = false;
+    if (pendingSaveBtn) {
+      pendingSaveBtn.disabled = false;
+    }
+    if (pendingCancelBtn) {
+      pendingCancelBtn.disabled = false;
+    }
     isSubmitting = false;
   }
+}
+
+async function submitMessage() {
+  await submitMessageWithText(msg.value);
 }
 
 function speechErrorMessage(code) {
@@ -466,11 +511,28 @@ send.addEventListener("click", () => {
   submitMessage();
 });
 
+if (pendingSaveBtn) {
+  pendingSaveBtn.addEventListener("click", async () => {
+    hidePendingConfirmCard();
+    msg.value = "sí";
+    await submitMessageWithText("sí");
+  });
+}
+
+if (pendingCancelBtn) {
+  pendingCancelBtn.addEventListener("click", async () => {
+    hidePendingConfirmCard();
+    msg.value = "no";
+    await submitMessageWithText("no");
+  });
+}
+
 ttsToggle.addEventListener("change", () => {
   if (ttsToggle.checked) {
     if (!canUseSpeechSynthesis()) {
       ttsToggle.checked = false;
       out.textContent = TTS_UNSUPPORTED_MSG;
+      hidePendingConfirmCard();
       return;
     }
   } else {
@@ -487,6 +549,7 @@ micBtn.addEventListener("click", () => {
   if (!SR) {
     out.textContent = VOICE_UNSUPPORTED_MSG;
     out.classList.remove("is-loading");
+    hidePendingConfirmCard();
     return;
   }
 
@@ -500,6 +563,7 @@ micBtn.addEventListener("click", () => {
     activeRecognition = null;
     finishListening();
     out.textContent = "Escucha detenida.";
+    hidePendingConfirmCard();
     return;
   }
 
@@ -527,6 +591,7 @@ micBtn.addEventListener("click", () => {
       submitMessage();
     } else {
       out.textContent = "No se entendió nada. Habla de nuevo.";
+      hidePendingConfirmCard();
     }
   };
 
@@ -540,6 +605,7 @@ micBtn.addEventListener("click", () => {
     }
     micCancelledByUser = false;
     out.textContent = speechErrorMessage(code);
+    hidePendingConfirmCard();
     finishListening();
   };
 
@@ -553,6 +619,7 @@ micBtn.addEventListener("click", () => {
   } catch (e) {
     activeRecognition = null;
     out.textContent = VOICE_UNSUPPORTED_MSG;
+    hidePendingConfirmCard();
     finishListening();
   }
 });

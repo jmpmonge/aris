@@ -56,6 +56,12 @@ Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intenci�
 - Mensajes con **apunta / guarda / nota** → guardado como nota y respuesta provisional de nota.
 - **recuérdame / tarea / pendiente** → tarea; **cita / calendario / evento / reunión** → evento.
 
+## Respuesta `POST /message` y ayuda visual (v0.18)
+
+- La respuesta JSON incluye **`ui_hint`** (string o `null`).
+- **`confirm_rescue`**: había `pending_action` y la última respuesta del usuario **no** se resolvió de forma segura (`needs_clarification` o `unknown` en `resolve_pending_reply`). El frontend web muestra una tarjeta contextual **Guardar** / **Cancelar** que reenvía `sí` / `no` por el mismo `POST /message`.
+- **`null` / ausente**: conversación normal, primera pregunta de confirmación, o pendiente resuelto (confirmar, cancelar, cambio de tipo claro, etc.); no se muestra esa botonera de rescate.
+
 ## OpenAI (opcional)
 
 - **`OPENAI_API_KEY`**: si falta o la llamada falla, las consultas usan la respuesta local de refuerzo. Se lee con `os.getenv` tras cargar el archivo `.env` de desarrollo (ver abajo).

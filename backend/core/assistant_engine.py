@@ -173,6 +173,9 @@ _CLARIFY_PENDING_REPLY = (
 )
 
 
+UI_HINT_CONFIRM_RESCUE = "confirm_rescue"
+
+
 class AssistantEngine:
     """Reglas locales guardan directo; OpenAI sugiere acciones con confirmación vía pending_action."""
 
@@ -201,14 +204,15 @@ class AssistantEngine:
                 return True
         return False
 
-    def process_message(self, text: str) -> tuple[str, str, str | None]:
+    def process_message(self, text: str) -> tuple[str, str, str | None, str | None]:
         """
-        Devuelve (respuesta, intent_type, texto_para_guardar | None).
-        Guardado automático solo con palabras clave claras o tras confirmación explícita (pending).
+        Devuelve (respuesta, intent_type, texto_para_guardar | None, ui_hint | None).
+        ui_hint == "confirm_rescue" solo si hubo pending_action y la respuesta del usuario
+        no se resolvió (needs_clarification o unknown).
         """
         raw = (text or "").strip()
         if not raw:
-            return ("Escribe un mensaje con contenido.", "consulta", None)
+            return ("Escribe un mensaje con contenido.", "consulta", None, None)
 
         logger.info("Procesando mensaje de usuario")
 
@@ -226,7 +230,7 @@ class AssistantEngine:
 
     def _process_pending_reply(
         self, raw: str, pending: dict
-    ) -> tuple[str, str, str | None]:
+    ) -> tuple[str, str, str | None, str | None]:
         logger.info(
             "pending_action activa (suggested_intent=%s)",
             pending.get("suggested_intent"),
@@ -247,17 +251,23 @@ class AssistantEngine:
         if category == "needs_clarification":
             cq = resolved.get("clarification_question")
             msg = (cq.strip() if isinstance(cq, str) else "") or _CLARIFY_PENDING_REPLY
-            logger.info("Solicitando aclaración; pending_action conservada")
-            return (msg, "ambiguo", None)
+            logger.info(
+                "Solicitando aclaración; pending_action conservada; ui_hint=%s",
+                UI_HINT_CONFIRM_RESCUE,
+            )
+            return (msg, "ambiguo", None, UI_HINT_CONFIRM_RESCUE)
 
         if category == "unknown":
-            logger.info("decisión unknown; pending_action conservada")
-            return (_UNKNOWN_PENDING_REPLY, "ambiguo", None)
+            logger.info(
+                "decisión unknown; pending_action conservada; ui_hint=%s",
+                UI_HINT_CONFIRM_RESCUE,
+            )
+            return (_UNKNOWN_PENDING_REPLY, "ambiguo", None, UI_HINT_CONFIRM_RESCUE)
 
         if category == "cancel":
             self._pending.clear_pending_action()
             logger.info("Acción pendiente cancelada (decisión cancel)")
-            return ("De acuerdo, no lo guardo.", "consulta", None)
+            return ("De acuerdo, no lo guardo.", "consulta", None, None)
 
         content = self._pending_content(pending)
 
@@ -287,22 +297,23 @@ class AssistantEngine:
             return self._confirmation_saved_reply("calendario", content)
 
         logger.warning("resolve_pending_reply: categoría inesperada %r; se trata como unknown", category)
-        return (_UNKNOWN_PENDING_REPLY, "ambiguo", None)
+        return (_UNKNOWN_PENDING_REPLY, "ambiguo", None, UI_HINT_CONFIRM_RESCUE)
 
     def _confirmation_saved_reply(
         self, intent: str, content: str
-    ) -> tuple[str, str, str]:
+    ) -> tuple[str, str, str, None]:
         if intent not in ("nota", "tarea", "calendario"):
             intent = "nota"
         label = {"nota": "nota", "tarea": "tarea", "calendario": "evento"}[intent]
-        return (f"Confirmado. Lo he guardado como {label}.", intent, content)
+        return (f"Confirmado. Lo he guardado como {label}.", intent, content, None)
 
-    def _process_fresh(self, raw: str) -> tuple[str, str, str | None]:
+    def _process_fresh(self, raw: str) -> tuple[str, str, str | None, None]:
         if self._keywords_match(raw, self._KW_NOTA):
             logger.info("Clasificación local: nota")
             return (
                 "He guardado esta nota provisionalmente.",
                 "nota",
+                None,
                 None,
             )
         if self._keywords_match(raw, self._KW_TAREA):
@@ -311,12 +322,14 @@ class AssistantEngine:
                 "He creado esta tarea provisional.",
                 "tarea",
                 None,
+                None,
             )
         if self._keywords_match(raw, self._KW_CALENDARIO):
             logger.info("Clasificación local: calendario")
             return (
                 "He preparado este evento provisional.",
                 "calendario",
+                None,
                 None,
             )
 
@@ -331,10 +344,10 @@ class AssistantEngine:
             )
             reply = try_consult_response(raw)
             if reply:
-                return (reply, "consulta", None)
+                return (reply, "consulta", None, None)
             logger.warning("Sin respuesta de consulta OpenAI; usando mensaje local de refuerzo")
             logger.info("Fallback a consulta local")
-            return (self._CONSULTA_LOCAL, "consulta", None)
+            return (self._CONSULTA_LOCAL, "consulta", None, None)
 
         intent = analysis["intent"]
         clean = (analysis.get("clean_content") or "").strip()
@@ -354,10 +367,10 @@ class AssistantEngine:
         if intent == "consulta":
             reply = try_consult_response(query_text)
             if reply:
-                return (reply, "consulta", None)
+                return (reply, "consulta", None, None)
             logger.warning("Consulta OpenAI sin respuesta; usando mensaje local de refuerzo")
             logger.info("Fallback a consulta local")
-            return (self._CONSULTA_LOCAL, "consulta", None)
+            return (self._CONSULTA_LOCAL, "consulta", None, None)
 
         suggested = self._suggested_intent_from_analysis(analysis, raw)
         date_text = analysis.get("date_text")
@@ -381,7 +394,7 @@ class AssistantEngine:
         reply = (
             f"He entendido que podría ser {tipo_preg}: «{contenido}». ¿Quieres que lo guarde?"
         )
-        return (reply, "ambiguo", None)
+        return (reply, "ambiguo", None, None)
 
     def _suggested_intent_from_analysis(self, analysis: dict, raw: str) -> str:
         intent = str(analysis.get("intent", "")).strip().lower()
