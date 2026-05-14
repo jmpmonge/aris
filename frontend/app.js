@@ -1,9 +1,13 @@
 const BASE = "http://127.0.0.1:8000";
 const API_MESSAGE = `${BASE}/message`;
 const API_HISTORY = `${BASE}/history`;
+const API_NOTES = `${BASE}/notes`;
+const API_TASKS = `${BASE}/tasks`;
 
 const THINKING_MSG = "ARIS está pensando...";
 const HISTORY_LOADING_MSG = "Cargando historial…";
+const NOTES_LOADING_MSG = "Cargando notas…";
+const TASKS_LOADING_MSG = "Cargando tareas…";
 const LISTENING_MSG = "Escuchando...";
 const VOICE_UNSUPPORTED_MSG =
   "Tu navegador no permite entrada de voz en este momento.";
@@ -15,7 +19,11 @@ const send = document.getElementById("send");
 const out = document.getElementById("out");
 const clearBtn = document.getElementById("clear-btn");
 const historyBtn = document.getElementById("history-btn");
+const notesBtn = document.getElementById("notes-btn");
+const tasksBtn = document.getElementById("tasks-btn");
 const historyOut = document.getElementById("history-out");
+const notesOut = document.getElementById("notes-out");
+const tasksOut = document.getElementById("tasks-out");
 const micBtn = document.getElementById("mic-btn");
 const ttsToggle = document.getElementById("tts-toggle");
 const ttsStopBtn = document.getElementById("tts-stop");
@@ -95,6 +103,97 @@ function renderHistory(items) {
     ul.appendChild(li);
   }
   historyOut.appendChild(ul);
+}
+
+function renderNotes(items) {
+  notesOut.textContent = "";
+  if (!Array.isArray(items) || items.length === 0) {
+    const p = document.createElement("p");
+    p.className = "history-empty";
+    p.textContent = "Todavía no hay notas.";
+    notesOut.appendChild(p);
+    return;
+  }
+
+  const ul = document.createElement("ul");
+  ul.className = "data-list notes-list";
+  const rows = items.slice().reverse();
+
+  for (const row of rows) {
+    const li = document.createElement("li");
+    li.className = "data-list-item note-item";
+
+    const contentEl = document.createElement("p");
+    contentEl.className = "note-content";
+    contentEl.textContent = row.content ?? "";
+
+    const timeEl = document.createElement("time");
+    timeEl.className = "note-meta-date";
+    const raw = row.created_at ?? "";
+    if (raw) {
+      timeEl.setAttribute("datetime", raw);
+    }
+    timeEl.textContent = formatDate(raw);
+
+    li.appendChild(contentEl);
+    li.appendChild(timeEl);
+    ul.appendChild(li);
+  }
+  notesOut.appendChild(ul);
+}
+
+function taskStatusLabel(completed) {
+  return completed ? "Completada" : "Pendiente";
+}
+
+function renderTasks(items) {
+  tasksOut.textContent = "";
+  if (!Array.isArray(items) || items.length === 0) {
+    const p = document.createElement("p");
+    p.className = "history-empty";
+    p.textContent = "Todavía no hay tareas.";
+    tasksOut.appendChild(p);
+    return;
+  }
+
+  const ul = document.createElement("ul");
+  ul.className = "data-list tasks-list";
+  const rows = items.slice().reverse();
+
+  for (const row of rows) {
+    const li = document.createElement("li");
+    li.className = "data-list-item task-item";
+
+    const titleEl = document.createElement("p");
+    titleEl.className = "task-title-line";
+    titleEl.textContent = row.title ?? "";
+
+    const meta = document.createElement("div");
+    meta.className = "task-meta";
+
+    const done = !!row.completed;
+    const statusEl = document.createElement("span");
+    statusEl.className = done
+      ? "task-status task-status--done"
+      : "task-status task-status--pending";
+    statusEl.textContent = taskStatusLabel(done);
+
+    const timeEl = document.createElement("time");
+    timeEl.className = "task-meta-date";
+    const raw = row.created_at ?? "";
+    if (raw) {
+      timeEl.setAttribute("datetime", raw);
+    }
+    timeEl.textContent = formatDate(raw);
+
+    meta.appendChild(statusEl);
+    meta.appendChild(timeEl);
+
+    li.appendChild(titleEl);
+    li.appendChild(meta);
+    ul.appendChild(li);
+  }
+  tasksOut.appendChild(ul);
 }
 
 function canUseSpeechSynthesis() {
@@ -333,5 +432,37 @@ historyBtn.addEventListener("click", async () => {
   } catch (e) {
     historyOut.textContent =
       "No se pudo cargar el historial. ¿Está el backend en http://127.0.0.1:8000?";
+  }
+});
+
+notesBtn.addEventListener("click", async () => {
+  notesOut.textContent = NOTES_LOADING_MSG;
+
+  try {
+    const res = await fetch(API_NOTES);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const items = await res.json();
+    renderNotes(items);
+  } catch (e) {
+    notesOut.textContent =
+      "No se pudieron cargar las notas. ¿Está el backend en http://127.0.0.1:8000?";
+  }
+});
+
+tasksBtn.addEventListener("click", async () => {
+  tasksOut.textContent = TASKS_LOADING_MSG;
+
+  try {
+    const res = await fetch(API_TASKS);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const items = await res.json();
+    renderTasks(items);
+  } catch (e) {
+    tasksOut.textContent =
+      "No se pudieron cargar las tareas. ¿Está el backend en http://127.0.0.1:8000?";
   }
 });
