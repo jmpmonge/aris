@@ -412,6 +412,37 @@ body {
   gap: 0.4rem;
 }
 
+.note-edit-btn,
+.task-edit-btn {
+  padding: 0.35rem 0.65rem;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(37, 99, 235, 0.45);
+  background: rgba(37, 99, 235, 0.08);
+  color: var(--accent);
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.note-edit-btn:hover:not(:disabled),
+.task-edit-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.15);
+}
+
+.note-edit-btn:disabled,
+.task-edit-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.note-edit-btn:focus-visible,
+.task-edit-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35);
+}
+
 .note-delete-btn {
   padding: 0.35rem 0.65rem;
   font: inherit;

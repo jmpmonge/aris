@@ -44,6 +44,51 @@ function formatDate(iso) {
   });
 }
 
+function eventTargetElement(event) {
+  const t = event.target;
+  if (t instanceof Element) {
+    return t;
+  }
+  if (t && t.parentElement instanceof Element) {
+    return t.parentElement;
+  }
+  return null;
+}
+
+async function httpErrorDetail(res, fallbackPrefix) {
+  let raw = "";
+  try {
+    raw = await res.text();
+  } catch (err) {
+    console.error("No se pudo leer el cuerpo de la respuesta de error", err);
+    return `${fallbackPrefix} (${res.status}).`;
+  }
+  let msg = `${fallbackPrefix} (${res.status}).`;
+  const trimmed = raw.trim();
+  if (trimmed) {
+    try {
+      const j = JSON.parse(trimmed);
+      if (typeof j.detail === "string") {
+        msg = j.detail;
+      } else if (Array.isArray(j.detail)) {
+        msg = j.detail
+          .map((item) =>
+            item && typeof item === "object" && "msg" in item
+              ? String(/** @type {{ msg?: unknown }} */ (item).msg ?? "")
+              : JSON.stringify(item)
+          )
+          .join("; ");
+      } else {
+        msg = trimmed.slice(0, 300);
+      }
+    } catch {
+      msg = trimmed.slice(0, 300);
+    }
+  }
+  console.error("Respuesta HTTP de error", res.status, trimmed || "(vacía)");
+  return msg;
+}
+
 function renderHistory(items) {
   historyOut.textContent = "";
   if (!Array.isArray(items) || items.length === 0) {
@@ -121,17 +166,17 @@ function renderNotes(items) {
   ul.className = "data-list notes-list";
   const rows = items.slice().reverse();
 
-  for (const row of rows) {
+  for (const note of rows) {
     const li = document.createElement("li");
     li.className = "data-list-item note-item";
 
     const contentEl = document.createElement("p");
     contentEl.className = "note-content";
-    contentEl.textContent = row.content ?? "";
+    contentEl.textContent = note.content ?? "";
 
     const timeEl = document.createElement("time");
     timeEl.className = "note-meta-date";
-    const raw = row.created_at ?? "";
+    const raw = note.created_at ?? "";
     if (raw) {
       timeEl.setAttribute("datetime", raw);
     }
@@ -140,10 +185,16 @@ function renderNotes(items) {
     li.appendChild(contentEl);
     li.appendChild(timeEl);
 
-    const noteId = row.id != null ? String(row.id) : "";
+    const noteId = note.id != null ? String(note.id) : "";
     if (noteId) {
       const actions = document.createElement("div");
       actions.className = "note-actions";
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "note-edit-btn";
+      editBtn.textContent = "Editar";
+      editBtn.setAttribute("data-note-id", noteId);
+      actions.appendChild(editBtn);
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "note-delete-btn";
@@ -176,16 +227,16 @@ function renderTasks(items) {
   ul.className = "data-list tasks-list";
   const rows = items.slice().reverse();
 
-  for (const row of rows) {
+  for (const task of rows) {
     const li = document.createElement("li");
-    const done = !!row.completed;
+    const done = !!task.completed;
     li.className = done
       ? "data-list-item task-item task-item--done"
       : "data-list-item task-item";
 
     const titleEl = document.createElement("p");
     titleEl.className = "task-title-line";
-    titleEl.textContent = row.title ?? "";
+    titleEl.textContent = task.title ?? "";
 
     const meta = document.createElement("div");
     meta.className = "task-meta";
@@ -198,7 +249,7 @@ function renderTasks(items) {
 
     const timeEl = document.createElement("time");
     timeEl.className = "task-meta-date";
-    const raw = row.created_at ?? "";
+    const raw = task.created_at ?? "";
     if (raw) {
       timeEl.setAttribute("datetime", raw);
     }
@@ -210,7 +261,7 @@ function renderTasks(items) {
     li.appendChild(titleEl);
     li.appendChild(meta);
 
-    const taskId = row.id != null ? String(row.id) : "";
+    const taskId = task.id != null ? String(task.id) : "";
     if (taskId) {
       const actions = document.createElement("div");
       actions.className = "task-actions";
@@ -222,6 +273,12 @@ function renderTasks(items) {
         btn.setAttribute("data-task-id", taskId);
         actions.appendChild(btn);
       }
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "task-edit-btn";
+      editBtn.textContent = "Editar";
+      editBtn.setAttribute("data-task-id", taskId);
+      actions.appendChild(editBtn);
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "task-delete-btn";
@@ -479,7 +536,7 @@ async function loadNotesList() {
   notesOut.textContent = NOTES_LOADING_MSG;
 
   try {
-    const res = await fetch(API_NOTES);
+    const res = await fetch(API_NOTES, { cache: "no-store" });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -510,7 +567,53 @@ notesBtn.addEventListener("click", () => {
 });
 
 notesOut.addEventListener("click", async (e) => {
-  const btn = e.target.closest("button.note-delete-btn");
+  const from = eventTargetElement(e);
+  if (!from) {
+    return;
+  }
+  const editBtn = from.closest("button.note-edit-btn");
+  if (editBtn) {
+    const noteId = editBtn.getAttribute("data-note-id");
+    if (!noteId) {
+      return;
+    }
+    const li = editBtn.closest("li.note-item");
+    const contentEl = li ? li.querySelector(".note-content") : null;
+    const current = contentEl ? contentEl.textContent : "";
+    const next = window.prompt("Nuevo contenido de la nota:", current);
+    if (next === null) {
+      return;
+    }
+    const trimmed = String(next).trim();
+    if (!trimmed) {
+      setNotesFeedback("El texto no puede estar vacío.", 4000);
+      return;
+    }
+    editBtn.disabled = true;
+    const url = `${BASE}/notes/${encodeURIComponent(noteId)}`;
+    try {
+      const res = await fetch(url, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: trimmed }),
+      });
+      if (!res.ok) {
+        const errMsg = await httpErrorDetail(res, "No se pudo guardar la nota");
+        setNotesFeedback(errMsg, 5000);
+        editBtn.disabled = false;
+        return;
+      }
+      setNotesFeedback("Nota actualizada.", 3500);
+      await loadNotesList();
+    } catch (err) {
+      console.error("Error de red al guardar nota", err);
+      setNotesFeedback("Error de red al guardar.", 4000);
+      editBtn.disabled = false;
+    }
+    return;
+  }
+
+  const btn = from.closest("button.note-delete-btn");
   if (!btn) {
     return;
   }
@@ -542,7 +645,7 @@ async function loadTasksList() {
   tasksOut.textContent = TASKS_LOADING_MSG;
 
   try {
-    const res = await fetch(API_TASKS);
+    const res = await fetch(API_TASKS, { cache: "no-store" });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -573,7 +676,56 @@ tasksBtn.addEventListener("click", () => {
 });
 
 tasksOut.addEventListener("click", async (e) => {
-  const deleteBtn = e.target.closest("button.task-delete-btn");
+  const from = eventTargetElement(e);
+  if (!from) {
+    return;
+  }
+  const editTaskBtn = from.closest("button.task-edit-btn");
+  if (editTaskBtn) {
+    const taskIdEdit = editTaskBtn.getAttribute("data-task-id");
+    if (!taskIdEdit) {
+      return;
+    }
+    const liEdit = editTaskBtn.closest("li.task-item");
+    const titleLine = liEdit ? liEdit.querySelector(".task-title-line") : null;
+    const currentTitle = titleLine ? titleLine.textContent : "";
+    const nextTitle = window.prompt("Nuevo título de la tarea:", currentTitle);
+    if (nextTitle === null) {
+      return;
+    }
+    const trimmedTitle = String(nextTitle).trim();
+    if (!trimmedTitle) {
+      setTasksFeedback("El título no puede estar vacío.", 4000);
+      return;
+    }
+    editTaskBtn.disabled = true;
+    const patchUrl = `${BASE}/tasks/${encodeURIComponent(taskIdEdit)}`;
+    try {
+      const patchRes = await fetch(patchUrl, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: trimmedTitle }),
+      });
+      if (!patchRes.ok) {
+        const errMsg = await httpErrorDetail(
+          patchRes,
+          "No se pudo guardar la tarea"
+        );
+        setTasksFeedback(errMsg, 5000);
+        editTaskBtn.disabled = false;
+        return;
+      }
+      setTasksFeedback("Tarea actualizada.", 3500);
+      await loadTasksList();
+    } catch (err) {
+      console.error("Error de red al guardar tarea", err);
+      setTasksFeedback("Error de red al guardar.", 4000);
+      editTaskBtn.disabled = false;
+    }
+    return;
+  }
+
+  const deleteBtn = from.closest("button.task-delete-btn");
   if (deleteBtn) {
     const taskIdDel = deleteBtn.getAttribute("data-task-id");
     if (!taskIdDel) {
@@ -602,7 +754,7 @@ tasksOut.addEventListener("click", async (e) => {
     return;
   }
 
-  const btn = e.target.closest("button.task-complete-btn");
+  const btn = from.closest("button.task-complete-btn");
   if (!btn) {
     return;
   }
