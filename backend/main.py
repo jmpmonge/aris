@@ -2,7 +2,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.core.assistant_engine import AssistantEngine
-from backend.models.assistant_message import AssistantResponse, UserMessage
+from backend.models.assistant_message import (
+    AssistantResponse,
+    NotePatchBody,
+    TaskPatchBody,
+    UserMessage,
+)
 from backend.storage.history_store import HistoryStore
 from backend.storage.notes_store import NotesStore
 from backend.storage.tasks_store import TasksStore
@@ -46,9 +51,37 @@ def notes():
     return notes_store.get_notes()
 
 
+@app.patch("/notes/{note_id}")
+def patch_note(note_id: str, body: NotePatchBody):
+    content = (body.content or "").strip()
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="El contenido de la nota no puede estar vacío.",
+        )
+    updated = notes_store.update_note(note_id, content)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Nota no encontrada")
+    return updated
+
+
 @app.get("/tasks")
 def tasks():
     return tasks_store.get_tasks()
+
+
+@app.patch("/tasks/{task_id}")
+def patch_task(task_id: str, body: TaskPatchBody):
+    title = (body.title or "").strip()
+    if not title:
+        raise HTTPException(
+            status_code=400,
+            detail="El título de la tarea no puede estar vacío.",
+        )
+    updated = tasks_store.update_task(task_id, title)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Tarea no encontrada")
+    return updated
 
 
 @app.patch("/tasks/{task_id}/complete")

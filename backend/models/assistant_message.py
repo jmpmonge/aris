@@ -17,3 +17,11 @@ class AssistantResponse(BaseModel):
     text: str
     type: str = "assistant"
     created_at: datetime = Field(default_factory=_utc_now)
+
+
+class NotePatchBody(BaseModel):
+    content: str
+
+
+class TaskPatchBody(BaseModel):
+    title: str

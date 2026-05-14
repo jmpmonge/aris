@@ -62,3 +62,12 @@ class TasksStore:
             return False
         self._save(kept)
         return True
+
+    def update_task(self, task_id: str, title: str) -> dict | None:
+        items = self._load()
+        for t in items:
+            if t.get("id") == task_id:
+                t["title"] = title
+                self._save(items)
+                return t
+        return None

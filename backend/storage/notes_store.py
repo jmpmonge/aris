@@ -52,3 +52,12 @@ class NotesStore:
             return False
         self._save(kept)
         return True
+
+    def update_note(self, note_id: str, content: str) -> dict | None:
+        items = self._load()
+        for n in items:
+            if n.get("id") == note_id:
+                n["content"] = content
+                self._save(items)
+                return n
+        return None
