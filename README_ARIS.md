@@ -1,137 +1,153 @@
 # ARIS
 
-ARIS es una aplicación de asistente personal tipo secretaria inteligente.
+ARIS es una aplicación de asistente personal tipo secretaria inteligente: **frontend estático (HTML/CSS/JS)** y **backend FastAPI** que clasifica mensajes, puede usar **OpenAI** para consultas y análisis estructurado de intención, y persiste **historial, notas, tareas y eventos** en ficheros JSON locales.
 
-El objetivo final es que pueda convertirse en una app móvil para App Store y Android, pero el desarrollo inicial se hará con una web mínima y backend Python para mantener el control.
+Documentación complementaria: **[Estado actual](docs/ESTADO_ACTUAL_ARIS.md)** · **[Changelog](docs/CHANGELOG_ARIS.md)** · versiones en **`docs/versions/`**.
 
-## Principio del proyecto
+## Estado actual del proyecto (hasta v0.18 / estabilización v0.19)
 
-Primero se construye el núcleo comprensible.
+- **Backend FastAPI**: rutas REST, CORS para desarrollo, logging configurable.
+- **Frontend**: una sola página (`frontend/`) sin framework; consume la API del backend.
+- **OpenAI** (opcional): consultas cuando no hay keywords locales; **análisis estructurado** para frases ambiguas (**sin guardado automático desde la IA** en ese ramal; se pide confirmación y se crea **`pending_action`**).
+- **Entrada de voz (v0.4)**: transcripción en el navegador (Web Speech API); el audio no sube al servidor.
+- **Salida de voz (v0.5)**: lectura de la respuesta con `speechSynthesis`.
+- **Historial (v0.6+)**: persistido y expuesto vía `GET /history`.
+- **Notas y tareas (v0.6+)**: JSON + `GET`; listado en UI desde v0.7.
+- **Completar tareas (v0.8/v0.9)**: API y frontend.
+- **Borrar notas/tareas (v0.10/v0.11)** y **editar (v0.12/v0.13)**: API y frontend.
+- **Eventos (v0.14/v0.15)**: almacenamiento local y listado en frontend.
+- **`pending_action` (v0.17)**: confirmación inteligente de acciones ambiguas; el siguiente mensaje resuelve el pendiente antes que las reglas sueltas de keywords.
+- **`ui_hint` (v0.18)**: señal `confirm_rescue` para una botonera mínima **Guardar / Cancelar** solo cuando la respuesta al pendiente no se entiende con seguridad.
+- **Configuración**: fichero **`.env`** (plantilla **`.env.example`**); variables `OPENAI_API_KEY`, `OPENAI_MODEL`, `LOG_LEVEL`.
 
-Después se mejora la interfaz.
+## Arranque rápido
 
-Después se podrá crear una app móvil que use el mismo backend.
+**Backend** (desde la raíz del repo):
 
-## Nivel actual
+```bash
+cd /Users/jose/proyectos/Aris
+source .venv/bin/activate
+uvicorn backend.main:app --reload
+```
 
-Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intención `consulta` (v0.3 / Nivel 4 parcial)**: nota, tarea y calendario siguen con respuestas locales.
+- API: **http://127.0.0.1:8000**
+- Documentación interactiva (Swagger): **http://127.0.0.1:8000/docs**
+
+**Frontend**:
+
+```bash
+cd /Users/jose/proyectos/Aris/frontend
+python3 -m http.server 5500
+```
+
+- Interfaz: **http://127.0.0.1:5500**
+
+## Variables de entorno
+
+1. Copia la plantilla: **`cp .env.example .env`**
+2. Edita **`.env`**: pon tu **`OPENAI_API_KEY`** si quieres IA real.
+3. **`OPENAI_MODEL`**: en `.env.example` se sugiere `gpt-4o-mini`. Si **omités** la variable, el código usa un valor por defecto interno (p. ej. `gpt-5.5` en `backend/core/openai_client.py`).
+4. **`LOG_LEVEL`**: `INFO`, `DEBUG`, etc.
+5. **No subas `.env`** a Git (está en `.gitignore`).
+
+## Endpoints actuales
+
+| Método | Ruta |
+|--------|------|
+| GET | `/health` |
+| POST | `/message` |
+| GET | `/history` |
+| GET | `/notes` |
+| PATCH | `/notes/{note_id}` |
+| DELETE | `/notes/{note_id}` |
+| GET | `/tasks` |
+| PATCH | `/tasks/{task_id}` |
+| PATCH | `/tasks/{task_id}/complete` |
+| DELETE | `/tasks/{task_id}` |
+| GET | `/events` |
 
 ## Análisis estructurado de intención (v0.16)
 
-- Tras el **clasificador por palabras clave** (sin cambios), si no hay coincidencia se puede llamar a **OpenAI** con un único JSON: `intent`, `clean_content`, `date_text`, `confidence`, `needs_confirmation`, `reason`.
-- Sin `OPENAI_API_KEY` o si el análisis falla, el comportamiento es el de antes: consulta vía `try_consult_response` o mensaje local.
-- **OpenAI no ejecuta guardado** de notas, tareas ni eventos en v0.16: solo las reglas locales (`apunta`, `recuérdame`, `evento`, etc.) disparan `POST /message` → almacenamiento.
-- Si OpenAI detecta **consulta**, se responde como consulta habitual (mismo flujo que antes para ese ramal).
-- Si OpenAI sugiere **nota, tarea, calendario o ambiguo** (cualquier `confidence`), la respuesta pide **confirmación**, se guarda un **pendiente** en `data/pending_action.json` y el historial usa intent `ambiguo` hasta resolver (ver **v0.17**).
+- Tras el **clasificador por palabras clave**, si no hay coincidencia se puede llamar a **OpenAI** con JSON: `intent`, `clean_content`, `date_text`, `confidence`, `needs_confirmation`, `reason`.
+- Sin `OPENAI_API_KEY` o si el análisis falla, el comportamiento cae a consulta local o mensaje genérico.
+- **La IA no guarda sola** notas/tareas/eventos en ese flujo: las reglas locales (`apunta`, `recuérdame`, `evento`, etc.) siguen disparando guardado directo **solo sin** `pending_action` activo o tras confirmación.
+- Si OpenAI detecta **consulta**, se responde como consulta habitual.
+- Si sugiere **nota, tarea, calendario o ambiguo**, se pide **confirmación** y se escribe **`data/pending_action.json`**; el historial puede registrar intent **`ambiguo`** hasta resolver (v0.17).
 
 ### Cómo probar lo ambiguo (OpenAI activo)
 
-1. Anota el número de elementos en **GET /notes**, **GET /tasks** y **GET /events** (o cuenta líneas en `data/*.json`).
-2. Envía por **POST /message** una frase sin palabras clave pero orientada a acción, p. ej. «mañana tengo que ir al dentista».
-3. Tras el mensaje de confirmación (`He entendido que podría ser…`), las listas **siguen sin aumentar** hasta que confirmes.
-4. El historial registra el primer mensaje con **`ambiguo`**.
+1. Cuenta elementos en **GET /notes**, **GET /tasks**, **GET /events**.
+2. **POST /message** con una frase sin keywords pero orientada a acción, p. ej. «mañana tengo que ir al dentista».
+3. Tras la pregunta de confirmación, las listas **no** aumentan hasta que confirmes.
+4. El historial puede mostrar **`ambiguo`** en ese tramo.
 
 ## Confirmación de acciones (v0.17)
 
-- Tras una sugerencia ambigua (OpenAI), **`data/pending_action.json`** guarda: `original_text`, `suggested_intent`, `clean_content`, `date_text`, `confidence`, `created_at`.
-- **Prioridad**: si hay pendiente, el mensaje se resuelve con **`resolve_pending_reply`** antes que las reglas locales de nota/tarea/evento: no se crean ítems nuevos por palabras clave mientras exista `pending_action`.
-- **Capa local (solo inequívoca)**: coincidencia **exacta** del texto normalizado con una palabra corta de confirmación (`sí`/`si`, `vale`, `correcto`, `confirmo`, `adelante`), cancelación (`no`, `cancelar`, `cancela`, `olvídalo`, `déjalo`, … sin frases largas), o **solo** `como nota` / `como tarea` / `como evento` / `como calendario`. Cualquier otra cosa (p. ej. `siguardalo`, `si guardalo`, frases con `no` y `tarea`, `quiero que lo guardes como…`) pasa por **OpenAI** (`try_pending_reply_analysis`) con el contexto del pendiente.
-- **OpenAI (respuesta pendiente)**: devuelve JSON con `decision`, `confidence`, `reason`, `clarification_question`. Si `confidence < 0.70`, la decisión del modelo se trata como **necesita aclaración** (no guarda ni cancela). Si la `decision` no es válida, también se pide aclaración.
-- **Confirmar** (tras resolver): guarda según `suggested_intent`, limpia el pendiente, «Confirmado. Lo he guardado como …».
-- **Cancelar**: limpia el pendiente, «De acuerdo, no lo guardo.», historial como `consulta`.
-- **Cambiar tipo** (`save_as_*`): guarda `clean_content` con ese tipo y limpia el pendiente.
-- **Aclaración**: no guarda ni cancela; se usa `clarification_question` del modelo si viene; si no, mensaje fijo de opciones (nota / tarea / evento / cancelar).
-- **`unknown`**: mantiene el pendiente y responde con mensaje fijo pidiendo guardar, cancelar o indicar tipo (no se aplican reglas normales automáticamente).
+- **`pending_action`** guarda: `original_text`, `suggested_intent`, `clean_content`, `date_text`, `confidence`, `created_at`.
+- **Prioridad**: con pendiente abierto, el mensaje se resuelve con **`resolve_pending_reply`** antes que keywords sueltas de nota/tarea/evento.
+- **Capa local (solo inequívoca)**: confirmación (`sí`/`si`, `vale`, …), cancelación corta, o texto exactamente `como nota` / `como tarea` / `como evento` / `como calendario`. Lo demás puede ir a **OpenAI** (`try_pending_reply_analysis`).
+- **Umbral de confianza** (p. ej. menor que 0,70): se pide aclaración sin guardar ni cancelar.
+- **Confirmar / cancelar / save_as_***: ejecuta y limpia el pendiente cuando corresponde.
 
-### Pruebas rápidas
+### Comando claro (reglas, solo **sin** `pending_action`)
 
-1. **Ambiguo + confirmación local**: POST «sí» o «vale» exactos → lista crece; `pending_action.json` → `null`.
-2. **Ambiguo + cancelación local**: POST «no» exacto → sin altas; pendiente borrado.
-3. **Cambio de tipo local**: POST exactamente «como tarea» → tarea con `clean_content` del pendiente.
-4. **Voz / frase dudosa**: p. ej. «siguardalo» o «no quiero que lo guardes como tarea» → análisis OpenAI; sin clave o confianza baja → aclaración, sin guardar por palabra «tarea».
-5. **Sin pendiente**: «recuérdame…» sigue creando tarea por reglas locales como antes.
-
-### Comando claro (reglas, solo sin `pending_action`)
-
-- Mensajes con **apunta / guarda / nota** → guardado como nota y respuesta provisional de nota.
-- **recuérdame / tarea / pendiente** → tarea; **cita / calendario / evento / reunión** → evento.
+- **apunta / guarda / nota** → nota · **recuérdame / tarea / pendiente** → tarea · **cita / calendario / evento / reunión** → evento.
 
 ## Respuesta `POST /message` y ayuda visual (v0.18)
 
-- La respuesta JSON incluye **`ui_hint`** (string o `null`).
-- **`confirm_rescue`**: había `pending_action` y la última respuesta del usuario **no** se resolvió de forma segura (`needs_clarification` o `unknown` en `resolve_pending_reply`). El frontend web muestra una tarjeta contextual **Guardar** / **Cancelar** que reenvía `sí` / `no` por el mismo `POST /message`.
-- **`null` / ausente**: conversación normal, primera pregunta de confirmación, o pendiente resuelto (confirmar, cancelar, cambio de tipo claro, etc.); no se muestra esa botonera de rescate.
+- La respuesta incluye **`ui_hint`** (string o `null`).
+- **`confirm_rescue`**: había `pending_action` y la respuesta del usuario generó **`needs_clarification`** o **`unknown`** (o equivalente); el frontend puede mostrar **Guardar** / **Cancelar** que reenvían **`sí`** / **`no`** por el mismo `POST /message`.
+- **`null`**: conversación normal, primera confirmación, o pendiente resuelto; **no** se muestra esa botonera de rescate.
 
-## OpenAI (opcional)
+## Voz en el navegador
 
-- **`OPENAI_API_KEY`**: si falta o la llamada falla, las consultas usan la respuesta local de refuerzo. Se lee con `os.getenv` tras cargar el archivo `.env` de desarrollo (ver abajo).
-- **`OPENAI_MODEL`**: modelo de chat (por defecto `gpt-5.5` si la variable no está definida).
-- **`LOG_LEVEL`**: nivel de logging del proceso (`INFO` por defecto). Con **`DEBUG`** verás trazas del flujo de clasificación y del análisis estructurado (nunca se registran claves).
+- **Micrófono**: Web Speech API; HTTPS o `localhost`; compatible p. ej. con Chrome.
+- **Leer respuestas**: `speechSynthesis` tras respuesta exitosa; **Detener voz** cancela la lectura.
 
-### Variables de entorno en desarrollo (`.env`)
+## Pruebas mínimas recomendadas
 
-1. Copia la plantilla: **`cp .env.example .env`** (desde la raíz del repositorio).
-2. Edita **`.env`** y sustituye el valor de `OPENAI_API_KEY` por tu clave real.
-3. **No subas `.env` a Git**: el archivo está listado en **`.gitignore`** (solo conviven en el repo `.env.example` sin secretos).
-4. **`LOG_LEVEL`** (opcional): nivel de logging del backend (`DEBUG`, `INFO`, `WARNING`, `ERROR`). Por defecto **`INFO`**. Usa **`LOG_LEVEL=DEBUG`** para ver llamadas a OpenAI y resultados estructurados (sin claves).
+- Enviar una **consulta** (con o sin OpenAI).
+- Crear **nota**, **tarea** y **evento** vía mensajes con keywords (sin pendiente bloqueando).
+- Ver **historial**, **notas**, **tareas** y **eventos** en la UI o vía GET.
+- **Editar** y **borrar** nota y tarea; **completar** tarea.
+- Frase **ambigua** con API: comprobar **`pending_action`**, confirmar con «sí» o cancelar con «no».
+- Tras aclaración ambigua, si aparece **`ui_hint: "confirm_rescue"`**, usar la botonera y verificar que envía `sí` / `no`.
 
-## Voz en el navegador (v0.4)
+## Estructura principal del repositorio
 
-- El botón de **micrófono** usa la **Web Speech API** del navegador: el audio se transcribe **solo en cliente** y el texto se envía con el mismo flujo que **Enviar** (`POST /message`).
-- Suele requerir **HTTPS** o `localhost` y un navegador compatible (p. ej. Chrome). No se envía audio al backend.
-
-## Salida por voz (v0.5)
-
-- Opción **«Leer respuestas»** usa **`speechSynthesis`** del navegador: tras una respuesta exitosa de `POST /message`, se lee el texto de ARIS en voz alta (sin subir audio al servidor).
-- **«Detener voz»** cancela la lectura actual. Si el navegador no soporta síntesis, se muestra un mensaje claro en pantalla.
-
-## Objetivo del Nivel 1
-
-Crear una web sencilla que permita:
-
-- escribir un mensaje
-- enviarlo a un backend Python/FastAPI
-- clasificarlo de forma simple
-- responder como asistente
-- simular nota, tarea, calendario o consulta
-
-## Estructura actual permitida
-
+```
 backend/
 ├── main.py
 ├── core/
 │   ├── assistant_engine.py
-│   └── openai_client.py
+│   ├── openai_client.py
+│   └── logging_setup.py
 ├── models/
 │   └── assistant_message.py
 └── storage/
-    └── history_store.py
+    ├── history_store.py
+    ├── notes_store.py
+    ├── tasks_store.py
+    ├── events_store.py
+    └── pending_action_store.py
 
 frontend/
 ├── index.html
 ├── style.css
 └── app.js
 
-## Niveles futuros
+docs/
+├── CHANGELOG_ARIS.md
+├── ESTADO_ACTUAL_ARIS.md
+└── versions/
+```
 
-### Nivel 2
-Guardar historial local o en archivo JSON.
+Los datos de ejecución viven bajo **`data/`** (ignorado por Git; ver `.gitignore`).
 
-### Nivel 3
-Mejorar interfaz visual tipo app.
+## Línea de producto a largo plazo
 
-### Nivel 4
-Conectar OpenAI API.
-
-### Nivel 5
-Añadir voz.
-
-### Nivel 6
-Base de datos real.
-
-### Nivel 7
-Crear app móvil con Flutter o tecnología equivalente conectada al mismo backend.
+El objetivo declarado es eventualmente una **app móvil** en tiendas; hoy el alcance es una **web mínima** y un **núcleo de backend** claro y versionado.
 
 ## Regla de oro
 
-Si un archivo no puede explicarse en una frase, todavía no debe existir.
+Cada archivo debe tener un propósito claro y documentable; ante la duda, preferir simplicidad antes que capas innecesarias.

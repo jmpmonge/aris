@@ -15,7 +15,8 @@ dist/
 build/
 *.pyc
 
-# Datos locales de la app (historial en ejecución)
+# Datos locales de la app (historial, notas, tareas, eventos, pendiente, etc.)
+data/
 data/history.json
 data/*.json
 
