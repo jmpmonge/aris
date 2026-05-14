@@ -12,7 +12,7 @@ Documentación por versiones del proyecto **ARIS**. El detalle de cada versión 
 
 - **v0.7**: tag `v0.7` anotado sobre el commit `94a74c4` (retroactivo).
 - **v0.1.1** existe como tag (`e94dc42`): deja de versionar `data/history.json` en Git. No hay fichero `docs/versions/v0.1.1.md` en el conjunto acordado; el cambio se menciona aquí y en `v0.1.md` como aclaración.
-- **v0.17**: tag `v0.17` en el commit que incorpora `pending_action`, `interpret_pending_reply` y la carpeta `docs/`.
+- **v0.17**: tag `v0.17` en el commit que incorpora `pending_action`, la carpeta `docs/` y la resolución de respuestas al pendiente (`resolve_pending_reply`: reglas locales mínimas + `try_pending_reply_analysis` con OpenAI para casos dudosos).
 
 ## Resumen por versión
 
@@ -34,7 +34,7 @@ Documentación por versiones del proyecto **ARIS**. El detalle de cada versión 
 | v0.14 | `v0.14` | `01c2a73` | Eventos en JSON + `GET /events` |
 | v0.15 | `v0.15` | `461b692` | Mostrar eventos en frontend |
 | v0.16 | `v0.16` | `599a5ea` | Análisis estructurado OpenAI sin guardado automático desde IA |
-| v0.17 | `v0.17` | *(mismo que `git rev-parse --short v0.17^{commit}`)* | Confirmación de acciones ambiguas, `pending_action`, interpretación de respuestas |
+| v0.17 | `v0.17` | *(mismo que `git rev-parse --short v0.17^{commit}`)* | `pending_action`, confirmación; interpretación de respuestas local + OpenAI (`resolve_pending_reply`, `try_pending_reply_analysis`) |
 
 ## Índice de documentos
 

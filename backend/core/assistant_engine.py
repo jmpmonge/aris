@@ -4,6 +4,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from dotenv import load_dotenv
 
@@ -12,6 +13,7 @@ load_dotenv(_REPO_ROOT / ".env")
 
 from backend.core.openai_client import (
     try_consult_response,
+    try_pending_reply_analysis,
     try_structured_intent_analysis,
 )
 from backend.storage.pending_action_store import PendingActionStore
@@ -28,105 +30,142 @@ def _strip_accents(s: str) -> str:
     return "".join(c for c in nkfd if unicodedata.category(c) != "Mn")
 
 
-def interpret_pending_reply(text: str) -> str:
-    """
-    Interpreta la respuesta del usuario cuando hay una acción pendiente.
-    Devuelve: confirm | cancel | save_as_note | save_as_task | save_as_event |
-              needs_clarification | unknown
-    """
+_ALLOWED_PENDING_DECISIONS = frozenset(
+    {
+        "confirm",
+        "cancel",
+        "save_as_note",
+        "save_as_task",
+        "save_as_event",
+        "needs_clarification",
+        "unknown",
+    }
+)
+
+
+def _normalize_exact_local_reply(text: str) -> str:
     raw = (text or "").strip()
     if not raw:
-        return "unknown"
-
+        return ""
     norm = _strip_accents(raw.lower())
     norm = re.sub(r"[^\w\s]+", " ", norm)
     norm = re.sub(r"\s+", " ", norm).strip()
-    words = set(re.findall(r"[a-z0-9]+", norm))
-    tipos = words & {"nota", "tarea", "evento", "calendario"}
-    verbos = {
-        "quiero",
-        "guardes",
-        "guardar",
-        "guarde",
-        "guardalo",
-        "guardarlo",
-        "pongas",
-        "ponga",
-        "ponlo",
-        "sea",
+    return norm
+
+
+def _pending_resolve_dict(
+    decision: str,
+    confidence: float,
+    reason: str,
+    clarification_question: str | None,
+    source: str,
+) -> dict[str, Any]:
+    return {
+        "decision": decision,
+        "confidence": confidence,
+        "reason": reason,
+        "clarification_question": clarification_question,
+        "source": source,
     }
 
-    # 1) Negación + tipo (+ como o verbo de guardado): voz/transcripción ambigua
-    if "no" in words and tipos:
-        if "como" in words:
-            return "needs_clarification"
-        if words & verbos:
-            return "needs_clarification"
 
-    # 2) Cancelación explícita (tras filtrar lo anterior)
-    if norm == "no":
-        return "cancel"
-    if norm in ("cancelar", "cancela", "olvidalo", "dejalo"):
-        return "cancel"
-    if "no guardes nada" in norm:
-        return "cancel"
-    if "no lo guardes" in norm and "como" not in norm:
-        return "cancel"
-    if "no guardes" in norm and "nada" in norm:
-        return "cancel"
-    if "no quiero guardarlo" in norm and "como" not in norm:
-        return "cancel"
-    if "no quiero que lo guardes" in norm and "como" not in norm:
-        return "cancel"
+def resolve_pending_reply(text: str, pending_action: dict[str, Any]) -> dict[str, Any]:
+    """
+    Resuelve la respuesta del usuario cuando hay pending_action.
+    Solo casos inequívocos en local; el resto pasa por OpenAI (try_pending_reply_analysis).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return _pending_resolve_dict("unknown", 0.0, "texto vacío", None, "local")
 
-    # 3) Cambio de tipo sin negación conflictiva (frases relativamente explícitas)
-    if re.search(
-        r"\b("
-        r"como nota|guarda(?:lo)? como nota|mejor como nota|ponlo como nota|"
-        r"quiero que lo guardes como nota"
-        r")\b",
-        norm,
-    ):
-        return "save_as_note"
-    if re.search(
-        r"\b("
-        r"como tarea|guarda(?:lo)? como tarea|mejor como tarea|ponlo como tarea|"
-        r"quiero que lo guardes como tarea"
-        r")\b",
-        norm,
-    ):
-        return "save_as_task"
-    if re.search(
-        r"\b("
-        r"como evento|como calendario|guarda(?:lo)? como evento|guarda(?:lo)? como calendario|"
-        r"mejor como evento|ponlo como calendario|ponlo como evento|"
-        r"quiero que lo guardes como evento|quiero que lo guardes como calendario"
-        r")\b",
-        norm,
-    ):
-        return "save_as_event"
+    norm = _normalize_exact_local_reply(raw)
+    if not norm:
+        return _pending_resolve_dict("unknown", 0.0, "sin contenido útil", None, "local")
 
-    # 4) Confirmación clara
-    if norm in (
-        "si",
-        "vale",
-        "correcto",
-        "ok",
-        "okay",
-        "confirmo",
-        "adelante",
-    ):
-        return "confirm"
-    if norm.startswith("guardalo") and "como" not in norm:
-        return "confirm"
-    if re.match(r"^(si|vale)\s*([,.]|$)", norm) and "como" not in norm:
-        if not re.search(
-            r"\bcomo\s+(nota|tarea|evento|calendario)\b",
-            norm,
-        ):
-            return "confirm"
+    local_confirm = frozenset({"si", "vale", "correcto", "confirmo", "adelante"})
+    local_cancel = frozenset({"no", "cancelar", "cancela", "olvidalo", "dejalo"})
+    tipo_map = {
+        "como nota": "save_as_note",
+        "como tarea": "save_as_task",
+        "como evento": "save_as_event",
+        "como calendario": "save_as_event",
+    }
 
-    return "unknown"
+    if norm in local_confirm:
+        return _pending_resolve_dict(
+            "confirm", 1.0, "coincidencia local inequívoca", None, "local"
+        )
+    if norm in local_cancel:
+        return _pending_resolve_dict(
+            "cancel", 1.0, "coincidencia local inequívoca", None, "local"
+        )
+    if norm in tipo_map:
+        d = tipo_map[norm]
+        return _pending_resolve_dict(
+            d, 1.0, "cambio de tipo local inequívoco (solo «como …»)", None, "local"
+        )
+
+    parsed = try_pending_reply_analysis(raw, pending_action)
+    if parsed is None:
+        logger.warning(
+            "Respuesta pendiente: OpenAI no disponible o análisis fallido; se pide aclaración"
+        )
+        return _pending_resolve_dict(
+            "needs_clarification",
+            0.0,
+            "sin análisis OpenAI (clave ausente, error o respuesta inválida)",
+            None,
+            "local",
+        )
+
+    decision = str(parsed["decision"]).strip().lower()
+    conf = float(parsed["confidence"])
+    reason = str(parsed["reason"] or "")
+    cq_raw = parsed.get("clarification_question")
+    cq = str(cq_raw).strip() if isinstance(cq_raw, str) else None
+    if cq == "":
+        cq = None
+
+    if decision not in _ALLOWED_PENDING_DECISIONS:
+        logger.info(
+            "Respuesta pendiente: decisión %r fuera del conjunto permitido; needs_clarification",
+            decision,
+        )
+        return _pending_resolve_dict(
+            "needs_clarification",
+            conf,
+            f"decisión inválida del modelo: {decision}",
+            cq,
+            "openai",
+        )
+
+    if conf < 0.70:
+        logger.info(
+            "Respuesta pendiente: confidence %.2f < 0.70; needs_clarification (modelo decía %s)",
+            conf,
+            decision,
+        )
+        return _pending_resolve_dict(
+            "needs_clarification",
+            conf,
+            reason,
+            cq,
+            "openai",
+        )
+
+    return _pending_resolve_dict(
+        decision,
+        conf,
+        reason,
+        cq,
+        "openai",
+    )
+
+
+_UNKNOWN_PENDING_REPLY = (
+    "No he entendido si quieres guardarlo, cancelarlo o cambiar el tipo. "
+    "¿Quieres guardarlo como nota, tarea o evento, o prefieres cancelar?"
+)
 
 
 _CLARIFY_PENDING_REPLY = (
@@ -188,15 +227,36 @@ class AssistantEngine:
     def _process_pending_reply(
         self, raw: str, pending: dict
     ) -> tuple[str, str, str | None]:
-        category = interpret_pending_reply(raw)
-        logger.info("interpret_pending_reply: %s", category)
+        logger.info(
+            "pending_action activa (suggested_intent=%s)",
+            pending.get("suggested_intent"),
+        )
+        preview = str(pending.get("clean_content") or pending.get("original_text") or "")
+        logger.debug("pending clean_content preview: %.120s", preview)
+
+        resolved = resolve_pending_reply(raw, pending)
+        category = resolved["decision"]
+        logger.info(
+            "resolve_pending_reply: decision=%s source=%s confidence=%.2f",
+            category,
+            resolved["source"],
+            resolved["confidence"],
+        )
+        logger.debug("resolve_pending_reply: reason=%s", str(resolved.get("reason", ""))[:200])
 
         if category == "needs_clarification":
-            return (_CLARIFY_PENDING_REPLY, "ambiguo", None)
+            cq = resolved.get("clarification_question")
+            msg = (cq.strip() if isinstance(cq, str) else "") or _CLARIFY_PENDING_REPLY
+            logger.info("Solicitando aclaración; pending_action conservada")
+            return (msg, "ambiguo", None)
+
+        if category == "unknown":
+            logger.info("decisión unknown; pending_action conservada")
+            return (_UNKNOWN_PENDING_REPLY, "ambiguo", None)
 
         if category == "cancel":
             self._pending.clear_pending_action()
-            logger.info("Acción pendiente cancelada")
+            logger.info("Acción pendiente cancelada (decisión cancel)")
             return ("De acuerdo, no lo guardo.", "consulta", None)
 
         content = self._pending_content(pending)
@@ -208,7 +268,7 @@ class AssistantEngine:
                     str(pending.get("clean_content") or pending.get("original_text") or "")
                 )
             self._pending.clear_pending_action()
-            logger.info("Acción pendiente confirmada: tipo=%s", suggested)
+            logger.info("Acción pendiente confirmada: tipo=%s (decisión confirm)", suggested)
             return self._confirmation_saved_reply(suggested, content)
 
         if category == "save_as_note":
@@ -226,17 +286,8 @@ class AssistantEngine:
             logger.info("Acción pendiente confirmada: tipo=calendario")
             return self._confirmation_saved_reply("calendario", content)
 
-        # unknown: solo entonces reglas locales o recordatorio
-        if self._matches_local_action_command(raw):
-            self._pending.clear_pending_action()
-            return self._process_fresh(raw)
-
-        snippet = (pending.get("clean_content") or pending.get("original_text") or "").strip()
-        reminder = (
-            f"Aún espero tu confirmación sobre «{snippet}». "
-            "Responde sí o no, o di si es como nota, tarea o evento."
-        )
-        return (reminder, "ambiguo", None)
+        logger.warning("resolve_pending_reply: categoría inesperada %r; se trata como unknown", category)
+        return (_UNKNOWN_PENDING_REPLY, "ambiguo", None)
 
     def _confirmation_saved_reply(
         self, intent: str, content: str
@@ -353,10 +404,3 @@ class AssistantEngine:
             "tarea": "una tarea",
             "calendario": "un evento",
         }.get(intent, "una nota")
-
-    def _matches_local_action_command(self, raw: str) -> bool:
-        return (
-            self._keywords_match(raw, self._KW_NOTA)
-            or self._keywords_match(raw, self._KW_TAREA)
-            or self._keywords_match(raw, self._KW_CALENDARIO)
-        )

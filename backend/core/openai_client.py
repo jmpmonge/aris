@@ -20,6 +20,49 @@ _SYSTEM = (
 
 _INTENT_ALLOWED = frozenset({"nota", "tarea", "calendario", "consulta", "ambiguo"})
 
+_PENDING_REPLY_DECISIONS = frozenset(
+    {
+        "confirm",
+        "cancel",
+        "save_as_note",
+        "save_as_task",
+        "save_as_event",
+        "needs_clarification",
+        "unknown",
+    }
+)
+
+_PENDING_REPLY_SYSTEM = """Eres un analizador de respuestas cortas para ARIS (asistente personal).
+El usuario ya recibió una pregunta de confirmación sobre guardar algo (nota, tarea o evento).
+Ahora responde sobre esa acción PENDIENTE.
+
+Tu salida debe ser SIEMPRE un único objeto JSON válido (sin markdown ni texto fuera del JSON).
+
+Campos obligatorios:
+- "decision": exactamente uno de: confirm, cancel, save_as_note, save_as_task, save_as_event, needs_clarification, unknown
+- "confidence": número entre 0 y 1 (cuán seguro estás de la decisión respecto al texto del usuario).
+- "reason": una frase breve en español para depuración (por qué eliges esa decisión).
+- "clarification_question": string con UNA pregunta breve al usuario en español si decision es
+  needs_clarification o unknown y conviene acotar opciones; si no aplica, usa null.
+
+Contexto real:
+- El texto del usuario puede venir de RECONOCIMIENTO DE VOZ: sin comas, palabras pegadas
+  (ej. "siguardalo" puede ser "sí, guárdalo"), o "si guardalo".
+- "coma" en el texto puede ser pausa o "coma" literal ambigua (ej. "si coma quiero…" puede ser "sí, quiero…").
+- "si" sin tilde suele equivaler a "sí" cuando encaja confirmación.
+- Frases con "no" + "quiero" + "guardar/guardes" + tipo (tarea/nota/evento) pueden ser CANCELACIÓN
+  o CONFIRMACIÓN con matiz ("No, quiero…" mal transcrito). Si no estás seguro, usa needs_clarification.
+
+Criterios de decisión:
+- "confirm": el usuario confirma guardar tal como se sugirió (sí, vale, adelante, guárdalo sin cambiar tipo…).
+- "cancel": rechaza guardar (no, olvídalo, déjalo, cancelar…).
+- "save_as_note" / "save_as_task" / "save_as_event": quiere guardar pero CAMBIANDO el tipo explícitamente
+  (como tarea, como evento, hazlo nota, mejor calendario…). "save_as_event" incluye calendario.
+- "needs_clarification": el mensaje es ambiguo y conviene preguntar de nuevo (no decidas entre confirm/cancel).
+- "unknown": no entiendes la intención respecto a guardar/cancelar/cambiar tipo (ruido, otro tema, intraducible).
+
+Sé conservador: si hay duda fuerte entre confirmar y cancelar, o sobre el tipo, usa needs_clarification con confidence baja."""
+
 _INTENT_ANALYSIS_SYSTEM = """Eres un analizador de intención para ARIS (asistente personal).
 Tu salida debe ser SIEMPRE un único objeto JSON válido (sin markdown ni texto fuera del JSON).
 
@@ -109,6 +152,101 @@ def _normalize_analysis(data: dict[str, Any]) -> Optional[dict[str, Any]]:
         "needs_confirmation": needs_confirmation,
         "reason": reason,
     }
+
+
+def _normalize_pending_reply_analysis(data: dict[str, Any]) -> Optional[dict[str, Any]]:
+    decision = str(data.get("decision", "")).strip().lower()
+    if not decision:
+        return None
+
+    try:
+        confidence = float(data.get("confidence", 0))
+    except (TypeError, ValueError):
+        return None
+    confidence = max(0.0, min(1.0, confidence))
+
+    reason = str(data.get("reason", "")).strip() or "—"
+    raw_cq = data.get("clarification_question")
+    if raw_cq is None or raw_cq == "":
+        clarification_question = None
+    else:
+        clarification_question = str(raw_cq).strip() or None
+
+    return {
+        "decision": decision,
+        "confidence": confidence,
+        "reason": reason,
+        "clarification_question": clarification_question,
+    }
+
+
+def try_pending_reply_analysis(
+    user_text: str, pending_action: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    """Interpreta la respuesta del usuario ante una acción pendiente. Sin clave o error → None."""
+    key = (os.getenv("OPENAI_API_KEY") or "").strip()
+    if not key:
+        return None
+
+    model = (os.getenv("OPENAI_MODEL") or "gpt-5.5").strip() or "gpt-5.5"
+    text = (user_text or "").strip()
+    if not text:
+        return None
+
+    pending_payload = {
+        "original_text": pending_action.get("original_text"),
+        "suggested_intent": pending_action.get("suggested_intent"),
+        "clean_content": pending_action.get("clean_content"),
+        "date_text": pending_action.get("date_text"),
+        "confidence": pending_action.get("confidence"),
+    }
+    user_block = (
+        "Acción pendiente (JSON):\n"
+        f"{json.dumps(pending_payload, ensure_ascii=False)}\n\n"
+        "Respuesta actual del usuario (puede ser voz transcrita, sin puntuación):\n"
+        f"{text}"
+    )
+
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=key)
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": _PENDING_REPLY_SYSTEM},
+                {"role": "user", "content": user_block},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=400,
+            temperature=0.15,
+        )
+        raw = completion.choices[0].message.content
+        if raw is None:
+            logger.warning("Análisis respuesta pendiente: contenido vacío del modelo")
+            return None
+        try:
+            data = json.loads(str(raw).strip())
+        except json.JSONDecodeError as err:
+            logger.warning("Análisis respuesta pendiente: JSON inválido: %s", err)
+            return None
+        if not isinstance(data, dict):
+            logger.warning("Análisis respuesta pendiente: la respuesta JSON no es un objeto")
+            return None
+        out = _normalize_pending_reply_analysis(data)
+        if out is None:
+            logger.warning("Análisis respuesta pendiente: normalización rechazada")
+        else:
+            logger.info(
+                "Análisis respuesta pendiente OpenAI: decision=%s confidence=%.2f",
+                out["decision"],
+                out["confidence"],
+            )
+            logger.debug("Análisis respuesta pendiente: reason=%s", out["reason"][:200])
+        return out
+    except Exception:
+        logger.exception("Error en OpenAI: análisis de respuesta pendiente fallido")
+        return None
 
 
 def try_structured_intent_analysis(user_text: str) -> Optional[dict[str, Any]]:

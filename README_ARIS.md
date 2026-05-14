@@ -34,18 +34,24 @@ Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intenci�
 ## Confirmación de acciones (v0.17)
 
 - Tras una sugerencia ambigua (OpenAI), **`data/pending_action.json`** guarda: `original_text`, `suggested_intent`, `clean_content`, `date_text`, `confidence`, `created_at`.
-- **Confirmar** (`sí`, `si`, `vale`, `guárdalo`, etc.): guarda según `suggested_intent`, limpia el pendiente, responde «Confirmado. Lo he guardado como …» y el historial con intent `nota` / `tarea` / `calendario`.
-- **Cancelar** (`no`, `cancelar`, `olvídalo`, `no lo guardes`, …): limpia el pendiente, «De acuerdo, no lo guardo.», historial como `consulta`.
-- **Cambiar tipo** (`como nota`, `como tarea`, `como evento`, `como calendario`): guarda `clean_content` con ese tipo y limpia el pendiente.
-- Un **comando claro por reglas** con pendiente abierto cancela el flujo pendiente y procesa el mensaje nuevo como siempre.
+- **Prioridad**: si hay pendiente, el mensaje se resuelve con **`resolve_pending_reply`** antes que las reglas locales de nota/tarea/evento: no se crean ítems nuevos por palabras clave mientras exista `pending_action`.
+- **Capa local (solo inequívoca)**: coincidencia **exacta** del texto normalizado con una palabra corta de confirmación (`sí`/`si`, `vale`, `correcto`, `confirmo`, `adelante`), cancelación (`no`, `cancelar`, `cancela`, `olvídalo`, `déjalo`, … sin frases largas), o **solo** `como nota` / `como tarea` / `como evento` / `como calendario`. Cualquier otra cosa (p. ej. `siguardalo`, `si guardalo`, frases con `no` y `tarea`, `quiero que lo guardes como…`) pasa por **OpenAI** (`try_pending_reply_analysis`) con el contexto del pendiente.
+- **OpenAI (respuesta pendiente)**: devuelve JSON con `decision`, `confidence`, `reason`, `clarification_question`. Si `confidence < 0.70`, la decisión del modelo se trata como **necesita aclaración** (no guarda ni cancela). Si la `decision` no es válida, también se pide aclaración.
+- **Confirmar** (tras resolver): guarda según `suggested_intent`, limpia el pendiente, «Confirmado. Lo he guardado como …».
+- **Cancelar**: limpia el pendiente, «De acuerdo, no lo guardo.», historial como `consulta`.
+- **Cambiar tipo** (`save_as_*`): guarda `clean_content` con ese tipo y limpia el pendiente.
+- **Aclaración**: no guarda ni cancela; se usa `clarification_question` del modelo si viene; si no, mensaje fijo de opciones (nota / tarea / evento / cancelar).
+- **`unknown`**: mantiene el pendiente y responde con mensaje fijo pidiendo guardar, cancelar o indicar tipo (no se aplican reglas normales automáticamente).
 
 ### Pruebas rápidas
 
-1. **Ambiguo + confirmación**: cuenta ítems en notes/tasks/events → POST mensaje ambiguo (con clave OpenAI) → POST «sí» → una lista crece y `pending_action.json` queda en `null`.
-2. **Ambiguo + cancelación**: misma primera parte → POST «no» → listas iguales, pendiente borrado.
-3. **Cambio de tipo**: tras la pregunta → POST «como tarea» (o «como evento») → se crea tarea o evento según corresponda.
+1. **Ambiguo + confirmación local**: POST «sí» o «vale» exactos → lista crece; `pending_action.json` → `null`.
+2. **Ambiguo + cancelación local**: POST «no» exacto → sin altas; pendiente borrado.
+3. **Cambio de tipo local**: POST exactamente «como tarea» → tarea con `clean_content` del pendiente.
+4. **Voz / frase dudosa**: p. ej. «siguardalo» o «no quiero que lo guardes como tarea» → análisis OpenAI; sin clave o confianza baja → aclaración, sin guardar por palabra «tarea».
+5. **Sin pendiente**: «recuérdame…» sigue creando tarea por reglas locales como antes.
 
-### Comando claro (reglas)
+### Comando claro (reglas, solo sin `pending_action`)
 
 - Mensajes con **apunta / guarda / nota** → guardado como nota y respuesta provisional de nota.
 - **recuérdame / tarea / pendiente** → tarea; **cita / calendario / evento / reunión** → evento.
