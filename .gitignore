@@ -13,9 +13,15 @@ __pycache__/
 .eggs/
 dist/
 build/
+*.pyc
 
 # Datos locales de la app (historial en ejecución)
 data/history.json
+data/*.json
+
+# Variables de entorno (secretos locales)
+.env
+.env.local
 
 # Sistema / IDE
 .DS_Store
@@ -23,12 +29,3 @@ data/history.json
 .vscode/
 *.swp
 *~
-
-# Variables de entorno (si las usas más adelante)
-.env
-.env.local
-__pycache__/
-*.pyc
-__pycache__/
-*.pyc
-data/*.json

@@ -1,3 +1,14 @@
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(_REPO_ROOT / ".env")
+
+from backend.core.logging_setup import configure_logging
+
+configure_logging()
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -11,10 +22,12 @@ from backend.models.assistant_message import (
 from backend.storage.events_store import EventsStore
 from backend.storage.history_store import HistoryStore
 from backend.storage.notes_store import NotesStore
+from backend.storage.pending_action_store import PendingActionStore
 from backend.storage.tasks_store import TasksStore
 
 app = FastAPI()
-engine = AssistantEngine()
+pending_store = PendingActionStore()
+engine = AssistantEngine(pending_store)
 history_store = HistoryStore()
 notes_store = NotesStore()
 tasks_store = TasksStore()

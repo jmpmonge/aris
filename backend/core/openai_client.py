@@ -1,8 +1,17 @@
 """OpenAI opcional: consultas conversacionales y análisis estructurado de intención."""
 
 import json
+import logging
 import os
+from pathlib import Path
 from typing import Any, Optional
+
+from dotenv import load_dotenv
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+load_dotenv(_REPO_ROOT / ".env")
+
+logger = logging.getLogger(__name__)
 
 _SYSTEM = (
     "Eres ARIS, asistente personal. Responde siempre en español, de forma breve y útil "
@@ -61,10 +70,12 @@ def try_consult_response(user_text: str) -> Optional[str]:
         )
         raw = completion.choices[0].message.content
         if raw is None:
+            logger.warning("Consulta OpenAI: contenido de respuesta vacío")
             return None
         out = str(raw).strip()
         return out or None
     except Exception:
+        logger.exception("Error en OpenAI: consulta conversacional fallida")
         return None
 
 
@@ -130,10 +141,25 @@ def try_structured_intent_analysis(user_text: str) -> Optional[dict[str, Any]]:
         )
         raw = completion.choices[0].message.content
         if raw is None:
+            logger.warning("Análisis estructurado: contenido de respuesta vacío del modelo")
             return None
-        data = json.loads(str(raw).strip())
+        try:
+            data = json.loads(str(raw).strip())
+        except json.JSONDecodeError as err:
+            logger.warning(
+                "Análisis estructurado: no se pudo parsear JSON del modelo: %s",
+                err,
+            )
+            return None
         if not isinstance(data, dict):
+            logger.warning("Análisis estructurado: la respuesta JSON no es un objeto")
             return None
-        return _normalize_analysis(data)
+        out = _normalize_analysis(data)
+        if out is None:
+            logger.warning(
+                "Análisis estructurado: normalización rechazada (intent o campos inválidos)"
+            )
+        return out
     except Exception:
+        logger.exception("Error en OpenAI: análisis estructurado fallido")
         return None

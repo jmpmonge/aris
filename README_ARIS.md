@@ -22,14 +22,28 @@ Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intenci�
 - Sin `OPENAI_API_KEY` o si el análisis falla, el comportamiento es el de antes: consulta vía `try_consult_response` o mensaje local.
 - **OpenAI no ejecuta guardado** de notas, tareas ni eventos en v0.16: solo las reglas locales (`apunta`, `recuérdame`, `evento`, etc.) disparan `POST /message` → almacenamiento.
 - Si OpenAI detecta **consulta**, se responde como consulta habitual (mismo flujo que antes para ese ramal).
-- Si OpenAI sugiere **nota, tarea, calendario o ambiguo** (cualquier `confidence`), la respuesta pide **confirmación** y el historial usa intent `ambiguo`; no aumentan `GET /notes`, `GET /tasks` ni `GET /events`.
+- Si OpenAI sugiere **nota, tarea, calendario o ambiguo** (cualquier `confidence`), la respuesta pide **confirmación**, se guarda un **pendiente** en `data/pending_action.json` y el historial usa intent `ambiguo` hasta resolver (ver **v0.17**).
 
 ### Cómo probar lo ambiguo (OpenAI activo)
 
 1. Anota el número de elementos en **GET /notes**, **GET /tasks** y **GET /events** (o cuenta líneas en `data/*.json`).
 2. Envía por **POST /message** una frase sin palabras clave pero orientada a acción, p. ej. «mañana tengo que ir al dentista».
-3. Comprueba que **ninguna lista aumenta** y que la respuesta indica que hace falta **confirmación antes de guardar**.
-4. El historial debe registrar la interacción con intent **`ambiguo`** (o equivalente en tu vista de historial).
+3. Tras el mensaje de confirmación (`He entendido que podría ser…`), las listas **siguen sin aumentar** hasta que confirmes.
+4. El historial registra el primer mensaje con **`ambiguo`**.
+
+## Confirmación de acciones (v0.17)
+
+- Tras una sugerencia ambigua (OpenAI), **`data/pending_action.json`** guarda: `original_text`, `suggested_intent`, `clean_content`, `date_text`, `confidence`, `created_at`.
+- **Confirmar** (`sí`, `si`, `vale`, `guárdalo`, etc.): guarda según `suggested_intent`, limpia el pendiente, responde «Confirmado. Lo he guardado como …» y el historial con intent `nota` / `tarea` / `calendario`.
+- **Cancelar** (`no`, `cancelar`, `olvídalo`, `no lo guardes`, …): limpia el pendiente, «De acuerdo, no lo guardo.», historial como `consulta`.
+- **Cambiar tipo** (`como nota`, `como tarea`, `como evento`, `como calendario`): guarda `clean_content` con ese tipo y limpia el pendiente.
+- Un **comando claro por reglas** con pendiente abierto cancela el flujo pendiente y procesa el mensaje nuevo como siempre.
+
+### Pruebas rápidas
+
+1. **Ambiguo + confirmación**: cuenta ítems en notes/tasks/events → POST mensaje ambiguo (con clave OpenAI) → POST «sí» → una lista crece y `pending_action.json` queda en `null`.
+2. **Ambiguo + cancelación**: misma primera parte → POST «no» → listas iguales, pendiente borrado.
+3. **Cambio de tipo**: tras la pregunta → POST «como tarea» (o «como evento») → se crea tarea o evento según corresponda.
 
 ### Comando claro (reglas)
 
@@ -38,8 +52,16 @@ Implementado hasta **interfaz tipo app (Nivel 3)** y **OpenAI solo para intenci�
 
 ## OpenAI (opcional)
 
-- **`OPENAI_API_KEY`**: si falta o la llamada falla, las consultas usan la respuesta local de refuerzo.
-- **`OPENAI_MODEL`**: modelo de chat (por defecto `gpt-5.5`). No guardar la clave en el repositorio; usar variables de entorno o tu gestor de secretos.
+- **`OPENAI_API_KEY`**: si falta o la llamada falla, las consultas usan la respuesta local de refuerzo. Se lee con `os.getenv` tras cargar el archivo `.env` de desarrollo (ver abajo).
+- **`OPENAI_MODEL`**: modelo de chat (por defecto `gpt-5.5` si la variable no está definida).
+- **`LOG_LEVEL`**: nivel de logging del proceso (`INFO` por defecto). Con **`DEBUG`** verás trazas del flujo de clasificación y del análisis estructurado (nunca se registran claves).
+
+### Variables de entorno en desarrollo (`.env`)
+
+1. Copia la plantilla: **`cp .env.example .env`** (desde la raíz del repositorio).
+2. Edita **`.env`** y sustituye el valor de `OPENAI_API_KEY` por tu clave real.
+3. **No subas `.env` a Git**: el archivo está listado en **`.gitignore`** (solo conviven en el repo `.env.example` sin secretos).
+4. **`LOG_LEVEL`** (opcional): nivel de logging del backend (`DEBUG`, `INFO`, `WARNING`, `ERROR`). Por defecto **`INFO`**. Usa **`LOG_LEVEL=DEBUG`** para ver llamadas a OpenAI y resultados estructurados (sin claves).
 
 ## Voz en el navegador (v0.4)
 
