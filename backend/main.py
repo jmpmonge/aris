@@ -4,10 +4,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.core.assistant_engine import AssistantEngine
 from backend.models.assistant_message import AssistantResponse, UserMessage
 from backend.storage.history_store import HistoryStore
+from backend.storage.notes_store import NotesStore
+from backend.storage.tasks_store import TasksStore
 
 app = FastAPI()
 engine = AssistantEngine()
 history_store = HistoryStore()
+notes_store = NotesStore()
+tasks_store = TasksStore()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -24,6 +28,10 @@ def health():
 @app.post("/message")
 def message(body: UserMessage):
     reply_text, intent_type = engine.process_message(body.text)
+    if intent_type == "nota":
+        notes_store.add_note(body.text)
+    elif intent_type == "tarea":
+        tasks_store.add_task(body.text)
     history_store.save_interaction(body.text, reply_text, intent_type)
     return AssistantResponse(text=reply_text, type="assistant")
 
@@ -31,3 +39,13 @@ def message(body: UserMessage):
 @app.get("/history")
 def history():
     return history_store.get_history()
+
+
+@app.get("/notes")
+def notes():
+    return notes_store.get_notes()
+
+
+@app.get("/tasks")
+def tasks():
+    return tasks_store.get_tasks()

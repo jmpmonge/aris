@@ -29,3 +29,6 @@ data/history.json
 .env.local
 __pycache__/
 *.pyc
+__pycache__/
+*.pyc
+data/*.json
